@@ -65,9 +65,33 @@ def chain(tmp_path, request):
     ]
     write_deltalake(str(path), pa.Table.from_pylist(rows), partition_by=["ts_close_year"])
     registry = canonical / ".data_snapshots"
+    economics_path = canonical / "canonical_contract_economics.delta"
+    case = getattr(request, "param", None)
+    renewal = case in {"renewal", "changed_source", "duplicate"}
+    if renewal:
+        historical = {
+            "contract_id": "BRX6",
+            "assetcode": "BR",
+            "economics_session_date": datetime(2026, 7, 25).date(),
+            "effective_from_ts": datetime(2026, 7, 25, tzinfo=UTC),
+            "step_price_rub": 1.0,
+            "source_document_hash": "reviewed-document",
+            "created_at": datetime(2026, 7, 28, tzinfo=UTC),
+            "source_flags_json": json.dumps(
+                {
+                    "step_price_rule_id": "BR-native-history-2026-07-28",
+                    "step_price_rule_validation_method": "dated_official_tc",
+                    "step_price_rule_source_document_id": "reviewed-product-book",
+                },
+                separators=(",", ":"),
+            ),
+        }
+        write_deltalake(str(economics_path), pa.Table.from_pylist([historical]))
 
     def publish(parent=None, full=False):
         tables = {"canonical_bars": storage.capture_table(path)}
+        if renewal:
+            tables["canonical_contract_economics"] = storage.capture_table(economics_path)
         m = storage.create_snapshot(
             tables=tables,
             required_tables=list(tables),
@@ -91,7 +115,7 @@ def chain(tmp_path, request):
     research_root = snapshot_registry(output, "nightly", "pit_active_front")
     research = storage.create_snapshot(
         tables={**source["tables"], "accepted_output": storage.capture_table(result)},
-        required_tables=["canonical_bars", "accepted_output"],
+        required_tables=[*source["tables"], "accepted_output"],
         dataset_version="nightly",
         run_id="research",
         code_version="test",
@@ -108,7 +132,25 @@ def chain(tmp_path, request):
         mode="overwrite",
         predicate="ts_close_year = 2026",
     )
-    target = publish(source, full=getattr(request, "param", None) != "daily")
+    if renewal:
+        renewed = {
+            **historical,
+            "created_at": datetime(2026, 7, 31, tzinfo=UTC),
+            "source_flags_json": historical["source_flags_json"].replace("07-28", "07-31"),
+        }
+        actual = {
+            **renewed,
+            "economics_session_date": datetime(2026, 7, 31).date(),
+            "effective_from_ts": datetime(2026, 7, 31, tzinfo=UTC),
+            "step_price_rub": 2.0,
+        }
+        if case == "changed_source":
+            renewed["source_document_hash"] = "different-document"
+        economics_rows = [renewed, actual]
+        if case == "duplicate":
+            economics_rows.append(renewed)
+        write_deltalake(str(economics_path), pa.Table.from_pylist(economics_rows), mode="overwrite")
+    target = publish(source, full=case != "daily")
     return canonical, output, research_root, source, target, research, path
 
 
@@ -225,6 +267,7 @@ def test_native_diff_bridge_retains_immutable_history_and_admits_scoped_daily(ch
         timeframes=["15m"],
     )
     assert resolved["outcome"] == "SCOPED" and resolved["force_full_refresh"] is False
+
     assert resolved["windows"][0]["start_ts"] == "2026-07-23T00:00:00Z"
     for mutate in ("research", "scope", "references"):
         damaged = copy.deepcopy(bridge)
@@ -240,6 +283,75 @@ def test_native_diff_bridge_retains_immutable_history_and_admits_scoped_daily(ch
             storage.validate_recovery_bridge(damaged, root=root, research=research)
     with pytest.raises(ValueError, match="parents changed"):
         owner.recover_data_scope(**options, publish=True)
+
+
+@pytest.mark.parametrize("chain", ["renewal"], indirect=True)
+def test_native_rule_renewal_keeps_physical_proof_and_admits_real_effect(chain):
+    canonical, output, research_root, source, target, research, _ = chain
+    root = canonical / ".data_snapshots"
+    result = owner.recover_data_scope(
+        canonical_root=canonical,
+        research_root=research_root,
+        not_before="2026-07-29T00:00:00Z",
+        expected_data_id=target["snapshot_id"],
+        expected_research_id=research["snapshot_id"],
+        spark_session_factory=spark_factory,
+        publish=True,
+    )
+    report, bridge = result["report"], result["manifest"]
+    physical = report["tables"]["canonical_contract_economics"]
+    assert (physical["changed_rows"], physical["start_ts"]) == (3, "2026-07-25T00:00:00Z")
+    assert report["schema_version"] == 2
+    assert report["effect_equivalence"] == {
+        "table_name": "canonical_contract_economics",
+        "kind": "native_step_price_rule_renewal",
+        "changed_rows": 1,
+        "start_ts": "2026-07-31T00:00:00Z",
+        "end_ts": "2026-07-31T00:00:00Z",
+    }
+    assert report["windows"][0]["start_ts"] == "2026-07-30T00:00:00Z"
+    assert report["preserved_prefix_rows"] == 1
+    assert bridge["tables"] == target["tables"]
+    assert (
+        storage.capture_table(canonical / "canonical_contract_economics.delta")
+        == (target["tables"]["canonical_contract_economics"])
+    )
+    assert storage.validate_recovery_bridge(bridge, root=root, research=research) == source
+    resolved = resolve_refresh_scope(
+        data_manifest_path=root / "manifests" / f"{bridge['snapshot_id']}.json",
+        materialized_output_dir=output,
+        dataset_version="nightly",
+        timeframes=["15m"],
+    )
+    assert resolved["outcome"] == "SCOPED" and resolved["force_full_refresh"] is False
+    for changed, error in (
+        ({"changed_rows": 2}, "inconsistent physical and effect counts"),
+        ({"end_ts": "2026-08-01T00:00:00Z"}, "outside its physical range"),
+    ):
+        damaged = copy.deepcopy(bridge)
+        proof = damaged["parameters"]["downstream_scope"]["recovery"]
+        proof["effect_equivalence"].update(changed)
+        proof.pop("report_sha256")
+        proof["report_sha256"] = storage._recovery_digest(proof)
+        with pytest.raises(ValueError, match=error):
+            storage.validate_recovery_bridge(damaged, root=root, research=research)
+
+
+@pytest.mark.parametrize("chain", ["changed_source", "duplicate"], indirect=True)
+def test_native_rule_renewal_does_not_hide_earlier_source_or_row_count_changes(chain):
+    canonical, _, research_root, _, target, research, _ = chain
+    with pytest.raises(
+        ValueError, match="precedes explicit lower bound: canonical_contract_economics"
+    ):
+        owner.recover_data_scope(
+            canonical_root=canonical,
+            research_root=research_root,
+            not_before="2026-07-29T00:00:00Z",
+            expected_data_id=target["snapshot_id"],
+            expected_research_id=research["snapshot_id"],
+            spark_session_factory=spark_factory,
+            publish=False,
+        )
 
 
 @pytest.fixture

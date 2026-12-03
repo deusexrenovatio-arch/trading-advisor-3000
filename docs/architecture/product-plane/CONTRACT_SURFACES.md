@@ -64,6 +64,8 @@ The following contracts are versioned and test-covered, but they are not part of
 - `research_run_summary.v1`
 - `data_scope_recovery.v1`: exact native Data segment proof, retained historical prefix,
   immutable bridge publication; [operational boundary](../../runbooks/app/data-research-snapshot-publication.md#explicit-scope-recovery).
+- `data_scope_recovery.v2` carries the same physical proof and a separate effect
+  range for a verified native step-price rule renewal. [Owning decision](data-scope-recovery.md#native-step-price-rule-renewal).
 - `data_economics_scope_transition.v1`: the native-proved zero-effect prepared to
   canonical economics transition, exact source/target pins and immutable metadata
   repair; [operator route](docs/runbooks/app/economics-canonical-cutover.md#complete-the-data-to-research-transition).

@@ -930,6 +930,20 @@ def validate_recovery_bridge(manifest, *, root, research, checkpoint_outputs=Non
     return source
 
 
+def _recovery_difference_range(record):
+    start_ts, end_ts = record["start_ts"], record["end_ts"]
+    if not record["changed_rows"]:
+        if start_ts is not None or end_ts is not None:
+            raise ValueError("recovery zero difference has a temporal range")
+        return None
+    if start_ts is None or end_ts is None:
+        raise ValueError("recovery lacks native difference evidence")
+    start, end = recovery_stamp(start_ts), recovery_stamp(end_ts)
+    if end < start:
+        raise ValueError("recovery range precedes bound or is inverted")
+    return start, end
+
+
 def _validate_recovery_report(manifest, root, research, report):
     from datetime import timedelta
 
@@ -940,7 +954,10 @@ def _validate_recovery_report(manifest, root, research, report):
 
     stamp, iso = recovery_stamp, recovery_iso
 
-    schema = Path(__file__).parents[1] / "contracts/schemas/data_scope_recovery.v1.json"
+    version = report.get("schema_version") if isinstance(report, dict) else None
+    if type(version) is not int or version not in {1, 2}:
+        raise ValueError("unsupported Data recovery report version")
+    schema = Path(__file__).parents[1] / f"contracts/schemas/data_scope_recovery.v{version}.json"
     validate_schema(load_schema(schema), report)
     if report["report_sha256"] != _recovery_digest(
         {k: v for k, v in report.items() if k != "report_sha256"}
@@ -971,6 +988,10 @@ def _validate_recovery_report(manifest, root, research, report):
         raise ValueError("recovery table coverage changed")
     if "input_read_consistency" in report:
         _validate_input_controls(target["tables"], report["input_read_consistency"]["inputs"])
+    equivalence = report.get("effect_equivalence")
+    if equivalence and equivalence["table_name"] not in report["tables"]:
+        raise ValueError("recovery equivalence lacks its physical table proof")
+    lower = stamp(report["not_before"])
     starts, ends = [], []
     for name, record in report["tables"].items():
         old, new = source["tables"][name], target["tables"][name]
@@ -991,21 +1012,31 @@ def _validate_recovery_report(manifest, root, research, report):
             raise ValueError("recovery native contract changed")
         open_pinned_table(old)
         open_pinned_table(new)
-        if record["changed_rows"]:
+        read_rows = record["read_rows_before"] + record["read_rows_after"]
+        physical_range = _recovery_difference_range(record)
+        if physical_range and (record["mode"] != "native_diff" or not read_rows):
+            raise ValueError("recovery lacks native difference evidence")
+        effect_range = physical_range
+        if equivalence and name == equivalence["table_name"]:
+            matched_rows = record["changed_rows"] - equivalence["changed_rows"]
             if (
-                record["mode"] != "native_diff"
-                or record["start_ts"] is None
-                or record["end_ts"] is None
-                or not record["read_rows_before"] + record["read_rows_after"]
+                not physical_range
+                or record["changed_rows"] > read_rows
+                or matched_rows <= 0
+                or matched_rows % 2
             ):
-                raise ValueError("recovery lacks native difference evidence")
-            start, end = stamp(record["start_ts"]), stamp(record["end_ts"])
-            if start < stamp(report["not_before"]) or end < start:
+                raise ValueError("recovery equivalence has inconsistent physical and effect counts")
+            effect_range = _recovery_difference_range(equivalence)
+            if effect_range and (
+                effect_range[0] < physical_range[0] or effect_range[1] > physical_range[1]
+            ):
+                raise ValueError("recovery effect is outside its physical range")
+        if effect_range:
+            start, end = effect_range
+            if start < lower:
                 raise ValueError("recovery range precedes bound or is inverted")
             starts.append(start)
             ends.append(end)
-        elif record["start_ts"] is not None or record["end_ts"] is not None:
-            raise ValueError("recovery zero difference has a temporal range")
     windows = report["windows"]
     if bool(starts) != bool(windows) or report["preserved_prefix_rows"] <= 0:
         raise ValueError("recovery cannot prove a bounded change and retained prefix")
