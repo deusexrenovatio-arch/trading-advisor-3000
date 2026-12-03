@@ -16,6 +16,7 @@ from trading_advisor_3000.product_plane.common.data_snapshots import (
 )
 
 from .canonical_bars_job import _create_spark_session
+from .moex_contract_economics_job import native_step_price_renewal_flags
 
 # Semantic effect starts, never ingestion/publication timestamps. Comparing both
 # directions includes deleted rows and the old start when an interval end changes.
@@ -39,6 +40,41 @@ EFFECT_COLUMNS = {
     "raw_moex_rms_limits": "trade_date",
     "raw_moex_rms_staticparams": "trade_date",
 }
+
+_RENEWAL_MARKER = "__native_step_price_renewal"
+_RENEWAL_COLUMNS = {"assetcode", "economics_session_date", "source_flags_json", "created_at"}
+
+
+def _with_renewal_effect(frame):
+    from pyspark.sql import functions as F  # type: ignore[import-not-found]
+
+    flags = native_step_price_renewal_flags(
+        F.col("source_flags_json"), F.col("assetcode"), F.col("economics_session_date")
+    )
+    return (
+        frame.withColumn(_RENEWAL_MARKER, flags.isNotNull())
+        .withColumn("source_flags_json", F.coalesce(flags, F.col("source_flags_json")))
+        .withColumn("created_at", F.when(~F.col(_RENEWAL_MARKER), F.col("created_at")))
+    )
+
+
+def _symmetric_difference(left, right):
+    return left.exceptAll(right).unionByName(right.exceptAll(left))
+
+
+def _difference_extent(delta, effect, name):
+    from pyspark.sql import functions as F  # type: ignore[import-not-found]
+
+    instant = F.col(effect).cast("timestamp")
+    row = delta.agg(
+        F.count("*").alias("n"),
+        F.sum(F.when(instant.isNull(), 1).otherwise(0)).alias("invalid"),
+        F.min(instant).alias("start"),
+        F.max(instant).alias("end"),
+    ).first()
+    if row["invalid"]:
+        raise ValueError("null or unparseable recovery effect time: " + name)
+    return row["n"], row["start"], row["end"]
 
 
 def _hash(value):
@@ -171,6 +207,7 @@ def compare_snapshot_tables(
     if set(source_tables) != set(target_tables) or "canonical_bars" not in source_tables:
         raise ValueError("recovery requires an unchanged Data table set")
     lower = stamp(not_before)
+    equivalence = None
     factory = spark_session_factory or _create_spark_session
     spark = factory("ta3000-data-scope-recovery", "local[2]")
     results, starts, ends = {}, [], []
@@ -214,32 +251,14 @@ def compare_snapshot_tables(
                 if left.schema != right.schema:
                     raise ValueError("recovery reader schema changed")
                 columns = left.columns
-                delta = (
-                    left.select(*columns)
-                    .exceptAll(right.select(*columns))
-                    .unionByName(right.select(*columns).exceptAll(left.select(*columns)))
-                )
+                delta = _symmetric_difference(left, right)
                 effect = EFFECT_COLUMNS.get(name)
                 if effect is None or effect not in columns:
                     if delta.limit(1).count():
                         raise ValueError("unproven recovery effect time: " + name)
                     count, start, end = 0, None, None
                 else:
-                    instant = F.col(effect).cast("timestamp")
-                    row = delta.agg(
-                        F.count("*").alias("n"),
-                        F.sum(F.when(instant.isNull(), 1).otherwise(0)).alias("invalid"),
-                        F.min(instant).alias("start"),
-                        F.max(instant).alias("end"),
-                    ).first()
-                    if row["invalid"]:
-                        raise ValueError("null or unparseable recovery effect time: " + name)
-                    count, start, end = row["n"], row["start"], row["end"]
-                if count:
-                    if stamp(start) < lower:
-                        raise ValueError("recovery change precedes explicit lower bound: " + name)
-                    starts.append(stamp(start))
-                    ends.append(stamp(end))
+                    count, start, end = _difference_extent(delta, effect, name)
                 record.update(
                     mode="native_diff",
                     read_rows_before=nleft,
@@ -248,6 +267,32 @@ def compare_snapshot_tables(
                     start_ts=iso(start) if count else None,
                     end_ts=iso(end) if count else None,
                 )
+                if (
+                    name == "canonical_contract_economics"
+                    and count
+                    and _RENEWAL_COLUMNS.issubset(columns)
+                    and _RENEWAL_MARKER not in columns
+                ):
+                    projected = _symmetric_difference(
+                        _with_renewal_effect(left), _with_renewal_effect(right)
+                    )
+                    effect_count, effect_start, effect_end = _difference_extent(
+                        projected, effect, name
+                    )
+                    if effect_count < count:
+                        equivalence = {
+                            "table_name": name,
+                            "kind": "native_step_price_rule_renewal",
+                            "changed_rows": effect_count,
+                            "start_ts": iso(effect_start) if effect_count else None,
+                            "end_ts": iso(effect_end) if effect_count else None,
+                        }
+                        count, start, end = effect_count, effect_start, effect_end
+                if count:
+                    if stamp(start) < lower:
+                        raise ValueError("recovery change precedes explicit lower bound: " + name)
+                    starts.append(stamp(start))
+                    ends.append(stamp(end))
             results[name] = record
         # Both domains are required: deleted pairs and old aliases remain dirty.
         frames = [
@@ -296,6 +341,7 @@ def compare_snapshot_tables(
             "windows": windows,
             "preserved_prefix_rows": prefix,
             "spark_version": spark.version,
+            **({"effect_equivalence": equivalence} if equivalence is not None else {}),
         }
     finally:
         spark.stop()

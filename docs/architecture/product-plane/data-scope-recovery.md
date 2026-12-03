@@ -32,9 +32,9 @@ unproven timestamps or incomplete coverage reject recovery.
 An operator lower bound checks actual changes; it never truncates earlier ones.
 Recovery without a retained prefix cannot silently become an all-domain rebuild.
 
-The single `data_scope_recovery.v1` report is embedded in the existing Data
-manifest downstream scope. Publication runs the native audit itself; an
-externally supplied report cannot authorize the metadata change.
+The versioned recovery report is embedded in the existing Data manifest's
+downstream scope. The Data owner runs the native audit before publication and
+derives its proof from the pinned input versions.
 
 ```mermaid
 flowchart LR
@@ -58,6 +58,48 @@ and after Data CAS and again during admission. If Research changes concurrently,
 an already-published bridge becomes unusable; it never grants a different scope.
 The caller can therefore receive failure after Data advanced safely. Retry must
 resolve the new accepted state rather than assume the old pointer survived.
+
+## Native step-price rule renewal
+
+Accepted for the 3 December 2026 recovery. The renewal date at the end of an
+asset's generated `native-history` rule ID describes how far the evidence was
+renewed. Extending that date from 20 to 26 November changed the creation
+timestamp and rule flag on 5,809 already published economics rows before
+15 November. Their row keys, intervals, source hashes and numeric values matched.
+
+The canonical economics MERGE retains the published row when the only changes
+are the creation timestamp and the renewal date of the same generated rule.
+It requires the row's asset, a valid renewal date covering its economics session,
+the dated official validation method and a source document. All other fields
+continue to participate in row equality, including the rest of the provenance
+JSON and the effective interval. New or substantively changed rows retain the
+original rule evidence for their write.
+
+Recovery applies the same equivalence to the two exact pinned versions of
+`canonical_contract_economics`. The physical multiset difference still covers
+every column and is retained in `tables`. A separate symmetric multiset
+comparison proves the actual effect of this table. It preserves keys,
+multiplicity, source hashes, values and dates. Unrecognized or malformed flags
+retain their original representation for comparison. Other tables retain their
+full physical differences as effects.
+
+When that proof excludes any matched pairs, the owner emits `data_scope_recovery.v2`
+with a table-specific `effect_equivalence` record. The consumer verifies the
+physical and effect counts, their ranges and the unchanged operator lower bound.
+Existing v1 reports retain their semantics. This route uses a metadata child
+and reuses the ordinary Data compare-and-set and Research admission. Correcting
+the 5,809 historical rows again would add another physical write. Computing
+from July would process an unaffected prefix.
+
+Deploy the v2 validator with the producer before publishing a v2 bridge. Keep
+a v2-capable reader while an accepted v2 bridge is still in use. An older reader
+fails closed on that report. A return to a compatible accepted anchor requires
+an authorized compare-and-set with fresh input and Research checks.
+
+Proof requires a persisted economics MERGE, a native comparison of real Delta
+versions, and the scoped consumer's readback. The existing recovery integration
+tests cover this path in isolation. Production recovery requires fresh pins and
+published consumer readback.
 
 This is metadata recovery, not a competing writer, registry or scheduler.
 No fake baseline success, cursor rewind, blanket compatibility alias or implicit
