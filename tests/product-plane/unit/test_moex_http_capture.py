@@ -21,7 +21,7 @@ class Response(io.BytesIO):
 def test_capture_retains_original_bytes_before_decode_and_ignores_observer_failure(monkeypatch):
     original = b'{"price":1.23000000001, "label":"\\u0430"}'
     captures = []
-    monkeypatch.setattr(iss_client.request, "urlopen", lambda *a, **k: Response(original))
+    monkeypatch.setattr(iss_client, "open_iss_request", lambda *a, **k: Response(original))
 
     def broken_observer(_event):
         raise RuntimeError("diagnostic sink failure")
@@ -38,7 +38,7 @@ def test_capture_retains_original_bytes_before_decode_and_ignores_observer_failu
 
 def test_malformed_json_is_still_captured_as_original_response(monkeypatch):
     captures = []
-    monkeypatch.setattr(iss_client.request, "urlopen", lambda *a, **k: Response(b"not-json"))
+    monkeypatch.setattr(iss_client, "open_iss_request", lambda *a, **k: Response(b"not-json"))
     client = iss_client.MoexISSClient(
         max_retries=0, response_capture=lambda meta, body: captures.append(body)
     )
@@ -57,7 +57,7 @@ def test_capture_sink_failure_aborts_without_retry_or_success(monkeypatch):
     def fail_capture(_metadata, _body):
         raise OSError("capture disk full")
 
-    monkeypatch.setattr(iss_client.request, "urlopen", open_response)
+    monkeypatch.setattr(iss_client, "open_iss_request", open_response)
     client = iss_client.MoexISSClient(max_retries=3, response_capture=fail_capture)
     with pytest.raises(iss_client.MoexCaptureError):
         client._get_json("/iss/test.json", params={})
@@ -76,7 +76,7 @@ def test_http_error_body_is_retained_before_failure(monkeypatch):
             io.BytesIO(b'{"error":"temporary"}'),
         )
 
-    monkeypatch.setattr(iss_client.request, "urlopen", fail)
+    monkeypatch.setattr(iss_client, "open_iss_request", fail)
     client = iss_client.MoexISSClient(
         max_retries=0, response_capture=lambda meta, body: captures.append((meta["status"], body))
     )
@@ -86,7 +86,7 @@ def test_http_error_body_is_retained_before_failure(monkeypatch):
 
 
 def test_response_byte_budget_is_fail_closed(monkeypatch):
-    monkeypatch.setattr(iss_client.request, "urlopen", lambda *a, **k: Response(b"12345"))
+    monkeypatch.setattr(iss_client, "open_iss_request", lambda *a, **k: Response(b"12345"))
     client = iss_client.MoexISSClient(max_response_bytes=4)
     with pytest.raises(iss_client.MoexCaptureError):
         client._get_json("/iss/test.json", params={})

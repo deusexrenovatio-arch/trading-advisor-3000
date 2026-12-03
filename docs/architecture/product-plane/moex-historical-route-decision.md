@@ -110,6 +110,33 @@ Operators should see only one clear answer to "which route is responsible for hi
 6. Manual helper scripts are allowed only for bounded bootstrap, repair, or forensic use.
 7. Manual full-route reruns are not a normal operating path.
 
+## Public ISS TLS trust
+
+MOEX moved public ISS to the Russian Trusted CA chain. The historical client's
+default system trust failed before the nightly date-specific coverage request
+could read the security catalog. The ISS client extends system trust with the
+official root for `https://iss.moex.com` on port 443. It ships the root with a
+reviewed SHA-256 fingerprint, checks the hostname, and follows redirects only
+within the same origin. Alternate endpoints use their existing system trust.
+Site-scoped trust avoids changing every network client's trust through the image
+or host. Turning off verification would remove source authentication.
+
+The Data Plane ISS client owns the anchor and rotation. A future CA change must
+update the bundled root and fingerprint together against the official source.
+Rollback is a code revert. Returning to system trust alone requires verifying
+the public ISS chain from the scheduled Linux runtime first.
+
+The decision keeps the current Dagster route, trading-date selection and
+request-level retry. It changes no publication contract or persisted state.
+The normal client read 843 unique RFUD rows for 2026-10-19 from the same Docker
+image and network used by the nightly. After a fault on the second page it
+retried that page and completed with the requested trading date on every row.
+This verifies acquisition. Nightly publication requires separate Data, CF and
+Research evidence from a current scheduled run.
+
+Sources: [MOEX integration notice](https://www.moex.com/en/keeping-access-to-moex-services)
+and [official root distribution](https://www.gosuslugi.ru/crt).
+
 ## Cleanup Rule
 To avoid accidental launches of the wrong contour:
 - active docs must point only to the authoritative route,

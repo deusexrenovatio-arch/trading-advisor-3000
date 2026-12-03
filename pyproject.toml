@@ -82,6 +82,7 @@ trading_advisor_3000 = [
   "product_plane/interfaces/frontend/dist/assets/*",
   "product_plane/domain/journal/migrations/*.sql",
   "product_plane/contracts/schemas/journal.v1.json",
+  "product_plane/data_plane/moex/russian_trusted_root_ca.pem",
 ]
 
 [tool.setuptools.packages.find]
