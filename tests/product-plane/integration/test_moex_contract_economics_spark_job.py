@@ -29,6 +29,7 @@ from trading_advisor_3000.spark_jobs.moex_contract_economics_job import (
     _fx_rates_frame,
     _with_latest_margin_calibration,
     _write_spark_delta_table,
+    native_step_price_renewal_flags,
     run_moex_contract_economics_spark_job,
 )
 
@@ -82,6 +83,115 @@ def test_economics_writer_skips_equal_rows_and_preserves_unchanged_lineage(tmp_p
             )["source_document_hash"]
             == "new-evidence"
         )
+    finally:
+        spark.stop()
+
+
+def test_economics_writer_retains_previous_native_rule_evidence_on_renewal(tmp_path, monkeypatch):
+    from deltalake import DeltaTable
+    from pyspark.sql import functions as F
+
+    from trading_advisor_3000.product_plane.data_plane.moex.economics import (
+        MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+    )
+
+    _configure_windows_spark_runtime(tmp_path, monkeypatch)
+    spark = _create_spark_session("economics-native-renewal-writer", "local[2]")
+    path = tmp_path / "canonical_contract_economics.delta"
+    flags = json.dumps(
+        {
+            "step_price_rule_id": "BR-native-history-2026-07-28",
+            "step_price_rule_validation_method": "dated_official_tc",
+            "step_price_rule_source_document_id": "reviewed-product-book",
+        },
+        separators=(",", ":"),
+    )
+    try:
+        published = spark.createDataFrame(
+            [("BRX6", "FUT_BR", "BR", "2026-07-25", "tc", "2026-07-25T10:00:00Z", 1.0)],
+            "contract_id string, instrument_id string, assetcode string, "
+            "economics_session_date string, clearing_type string, effective_from_ts string, "
+            "step_price_rub double",
+        ).withColumns(
+            {
+                "model_version": F.lit(MOEX_CONTRACT_ECONOMICS_MODEL_VERSION),
+                "source_flags_json": F.lit(flags),
+                "created_at": F.lit("2026-07-28T20:00:00Z").cast("timestamp"),
+            }
+        )
+        _write_spark_delta_table(
+            published, table_path=path, table_name="canonical_contract_economics"
+        )
+        version = DeltaTable(str(path)).version()
+        renewed_flags = flags.replace("07-28", "07-31")
+        renewed = published.withColumns(
+            {
+                "source_flags_json": F.lit(renewed_flags),
+                "created_at": F.lit("2026-07-31T20:00:00Z").cast("timestamp"),
+            }
+        )
+        _write_spark_delta_table(
+            renewed, table_path=path, table_name="canonical_contract_economics"
+        )
+        assert DeltaTable(str(path)).version() == version
+        assert read_delta_table_rows(path, limit=1)[0]["source_flags_json"] == flags
+
+        changed = renewed.withColumn("step_price_rub", F.lit(2.0))
+        _write_spark_delta_table(
+            changed, table_path=path, table_name="canonical_contract_economics"
+        )
+        row = read_delta_table_rows(path, limit=1)[0]
+        assert row["step_price_rub"] == 2.0
+        assert row["source_flags_json"] == renewed_flags
+    finally:
+        spark.stop()
+
+
+def test_native_rule_renewal_rejects_ambiguous_or_unvalidated_flags(tmp_path, monkeypatch):
+    from pyspark.sql import functions as F
+
+    _configure_windows_spark_runtime(tmp_path, monkeypatch)
+    spark = _create_spark_session("economics-native-renewal-qualification", "local[2]")
+    valid_id = "BR-native-history-2026-07-28"
+    payload = {
+        "step_price_rule_id": valid_id,
+        "step_price_rule_validation_method": "dated_official_tc",
+        "step_price_rule_source_document_id": "reviewed-product-book",
+    }
+
+    def flags(**changed):
+        return json.dumps({**payload, **changed}, separators=(",", ":"))
+
+    inputs = {
+        "valid": flags(),
+        "other_document": flags(step_price_rule_source_document_id="other-document"),
+        "other_date": flags(step_price_rule_id="BR-native-history-2026-07-31"),
+        "old_date": flags(step_price_rule_id="BR-native-history-2026-07-24"),
+        "invalid_date": flags(step_price_rule_id="BR-native-history-2026-07-32"),
+        "other_asset": flags(step_price_rule_id="GOLD-native-history-2026-07-28"),
+        "same_literal": flags(step_price_rule_id="BR-native-history"),
+        "line_terminator": flags(step_price_rule_id=valid_id + "\n"),
+        "wrong_method": flags(step_price_rule_validation_method="synthetic"),
+        "blank_document": flags(step_price_rule_source_document_id=" "),
+        "trailing_content": flags() + "{}",
+        "duplicate_key": '{"step_price_rule_id":"foreign",' + flags()[1:],
+        "nested_field": flags(injected={"step_price_rule_id": valid_id}),
+    }
+    try:
+        rows = spark.createDataFrame(list(inputs.items()), "case string, flags string").select(
+            "case",
+            native_step_price_renewal_flags(
+                F.col("flags"), F.lit("BR"), F.lit("2026-07-25").cast("date")
+            ).alias("normalized"),
+        )
+        matched = {row["case"]: row["normalized"] for row in rows.collect() if row["normalized"]}
+        assert set(matched) == {"valid", "other_date", "other_document"}
+        assert (
+            matched["valid"]
+            == matched["other_date"]
+            == flags(step_price_rule_id="BR-native-history")
+        )
+        assert matched["other_document"] != matched["valid"]
     finally:
         spark.stop()
 

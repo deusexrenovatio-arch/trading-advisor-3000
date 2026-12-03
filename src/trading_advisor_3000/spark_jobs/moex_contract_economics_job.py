@@ -53,6 +53,40 @@ _CANONICAL_MERGE_KEYS = {
     "canonical_contract_economics": ("contract_id", "economics_session_date", "clearing_type"),
 }
 
+# This is the ordered JSON shape emitted by _economics_frame. The exact
+# round trip limits equivalence to complete, unambiguous producer flags.
+_ECONOMICS_FLAGS_SCHEMA = (
+    "radius_source STRING, risk_session_date STRING, risk_available_from_ts STRING, "
+    "risk_selection STRING, fx_pair STRING, step_price_source STRING, "
+    "step_price_rule_id STRING, step_price_rule_validation_method STRING, "
+    "step_price_rule_source_document_id STRING, step_price_rule_min_step DOUBLE, "
+    "step_price_rule_lot_volume DOUBLE, step_price_rule_tick_value_quote DOUBLE, "
+    "effective_session_source STRING"
+)
+_NATIVE_RULE_ID = r"\A([A-Za-z0-9._]+)-native-history-([0-9]{4}-[0-9]{2}-[0-9]{2})\z"
+
+
+def native_step_price_renewal_flags(flags, assetcode, economics_session_date):
+    """Project only a validated generated renewal date for comparison."""
+    from pyspark.sql import functions as F  # type: ignore[import-not-found]
+
+    encoding = {"ignoreNullFields": "true"}
+    parsed = F.from_json(flags, _ECONOMICS_FLAGS_SCHEMA, {"allowSingleQuotes": "false"})
+    rule_id = parsed.getField("step_price_rule_id")
+    renewal_text = F.regexp_extract(rule_id, _NATIVE_RULE_ID, 2)
+    renewal_date = F.try_to_timestamp(renewal_text, F.lit("yyyy-MM-dd")).cast("date")
+    valid = (
+        (F.to_json(parsed, encoding) == flags)
+        & (parsed.getField("step_price_rule_validation_method") == "dated_official_tc")
+        & (F.length(F.trim(parsed.getField("step_price_rule_source_document_id"))) > 0)
+        & rule_id.rlike(_NATIVE_RULE_ID)
+        & (F.regexp_extract(rule_id, _NATIVE_RULE_ID, 1) == assetcode)
+        & (F.date_format(renewal_date, "yyyy-MM-dd") == renewal_text)
+        & (economics_session_date <= renewal_date)
+    )
+    normalized_id = F.concat(assetcode, F.lit("-native-history"))
+    return F.when(valid, F.to_json(parsed.withField("step_price_rule_id", normalized_id), encoding))
+
 
 def _spark_sql_type(type_name: str) -> str:
     normalized = type_name.strip().lower()
@@ -271,8 +305,25 @@ def _write_spark_delta_table(dataframe, *, table_path: Path, table_name: str) ->
 
             same = F.lit(True)
             for column in casted.columns:
-                if column != "created_at":
-                    same = same & F.col(f"source.{column}").eqNullSafe(F.col(f"target.{column}"))
+                if column == "created_at":
+                    continue
+                source_value, target_value = F.col(f"source.{column}"), F.col(f"target.{column}")
+                equal = source_value.eqNullSafe(target_value)
+                if table_name == "canonical_contract_economics" and column == "source_flags_json":
+                    source_flags = native_step_price_renewal_flags(
+                        source_value,
+                        F.col("source.assetcode"),
+                        F.col("source.economics_session_date"),
+                    )
+                    target_flags = native_step_price_renewal_flags(
+                        target_value,
+                        F.col("target.assetcode"),
+                        F.col("target.economics_session_date"),
+                    )
+                    equal = equal | (
+                        source_flags.isNotNull() & source_flags.eqNullSafe(target_flags)
+                    )
+                same = same & equal
             changed = (
                 casted.alias("source")
                 .join(target.alias("target"), same, "left_anti")

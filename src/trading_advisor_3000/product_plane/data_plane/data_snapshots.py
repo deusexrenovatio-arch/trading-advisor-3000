@@ -552,7 +552,7 @@ def recover_data_scope(
             spark_session_factory=spark_session_factory,
         )
         report = {
-            "schema_version": 1,
+            "schema_version": 2 if "effect_equivalence" in native else 1,
             "source": _recovery_identity(anchor),
             "target": _recovery_identity(data),
             "research": _recovery_identity(research),

@@ -195,8 +195,10 @@ deletions, old aliases and changed interval ends. Unknown features, identities,
 schemas, temporal scope or null timestamps reject; ingestion time is not effect time.
 The union of old/new canonical pairs defines the conservative dirty domain.
 
-`data_scope_recovery.v1` is the single report contract, embedded in the existing
-Data manifest's downstream scope. No new registry or table writer is introduced.
+The Data owner embeds the versioned recovery report in the existing Data
+manifest's downstream scope. V1 contains the full physical difference. V2
+retains that difference and adds the proven effect of native step-price renewal
+for canonical economics. [Owning decision](../../architecture/product-plane/data-scope-recovery.md#native-step-price-rule-renewal).
 Its source/target/Research IDs, manifest digests, native reference hashes, counts,
 full changed range, checked operator lower bound and retained historical prefix
 bind one complete ancestry segment. The publishing owner runs the native audit;
