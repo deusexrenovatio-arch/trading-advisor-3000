@@ -442,7 +442,7 @@ def test_futures_session_schedule_fails_closed_on_subscription_html(monkeypatch)
         )
 
     monkeypatch.setattr(
-        "trading_advisor_3000.product_plane.data_plane.moex.iss_client.request.urlopen",
+        "trading_advisor_3000.product_plane.data_plane.moex.iss_client.open_iss_request",
         _fake_urlopen,
     )
 
@@ -466,14 +466,14 @@ def test_history_board_securities_uses_stronger_retry_budget(monkeypatch) -> Non
         history_board_retry_backoff_seconds=0.0,
         request_event_hook=events.append,
     )
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, str]] = []
 
     def _fake_urlopen(req, timeout: float):  # noqa: ANN001 - urllib signature
         url = getattr(req, "full_url", str(req))
         params = parse.parse_qs(parse.urlparse(url).query)
         start = params.get("start", ["0"])[0]
-        calls.append((start, str(timeout)))
-        if start == "0" and len([item for item in calls if item[0] == "0"]) <= 4:
+        calls.append((start, params["date"][0], str(timeout)))
+        if start == "1" and sum(item[0] == "1" for item in calls) <= 4:
             raise URLError("flaky history page")
         payload = {
             "history": {
@@ -486,15 +486,16 @@ def test_history_board_securities_uses_stronger_retry_budget(monkeypatch) -> Non
                     "VOLUME",
                     "NUMTRADES",
                 ],
-                "data": (
-                    [["RFUD", "2026-04-01", "BRQ6", "Brent", "BR", 10, 1]] if start == "0" else []
-                ),
+                "data": {
+                    "0": [["RFUD", "2026-04-01", "BRQ6", "Brent", "BR", 10, 1]],
+                    "1": [["RFUD", "2026-04-01", "BRU6", "Brent", "BR", 12, 1]],
+                }.get(start, []),
             }
         }
         return _JsonResponse(payload)
 
     monkeypatch.setattr(
-        "trading_advisor_3000.product_plane.data_plane.moex.iss_client.request.urlopen",
+        "trading_advisor_3000.product_plane.data_plane.moex.iss_client.open_iss_request",
         _fake_urlopen,
     )
     monkeypatch.setattr(
@@ -509,9 +510,9 @@ def test_history_board_securities_uses_stronger_retry_budget(monkeypatch) -> Non
         trade_date=date(2026, 4, 1),
     )
 
-    assert [row.secid for row in rows] == ["BRQ6"]
-    start_zero_calls = [item for item in calls if item[0] == "0"]
-    assert len(start_zero_calls) == 5
+    assert [row.secid for row in rows] == ["BRQ6", "BRU6"]
+    assert [start for start, _, _ in calls] == ["0", *(["1"] * 5), "2"]
+    assert {day for _, day, _ in calls} == {"2026-04-01"}
     assert any(event.get("event") == "moex_history_page" for event in events)
     retry_events = [
         event
