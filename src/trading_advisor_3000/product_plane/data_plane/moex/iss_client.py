@@ -13,6 +13,8 @@ from typing import Any
 from urllib import parse, request
 from urllib.error import HTTPError, URLError
 
+from .iss_tls import open_iss_request
+
 DEFAULT_CANDLE_CHUNK_DAYS_BY_INTERVAL: dict[int, int] = {
     1: 7,
     60: 120,
@@ -335,7 +337,7 @@ class MoexISSClient:
             started = time.perf_counter()
             started_at = _utc_now_iso()
             try:
-                with request.urlopen(req, timeout=timeout_seconds) as response:
+                with open_iss_request(req, timeout=timeout_seconds) as response:
                     content_type = str(
                         getattr(response, "headers", {}).get("Content-Type", "") or ""
                     ).strip()
