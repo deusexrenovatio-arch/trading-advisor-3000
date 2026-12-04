@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from dagster import Definitions
 
 from trading_advisor_3000.dagster_defs import (
@@ -14,6 +15,7 @@ from trading_advisor_3000.dagster_defs import (
 )
 from trading_advisor_3000.product_plane.data_plane import run_sample_backfill
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_rows
+from trading_advisor_3000.product_plane.data_plane.moex import economics_cutover
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE_FIXTURE = (
@@ -35,6 +37,42 @@ def test_moex_canonical_refresh_declares_all_supporting_sidecars() -> None:
 
     assert "canonical_session_intervals.delta" in specs["moex_baseline_update"].outputs
     assert "canonical_session_intervals.delta" in specs["moex_canonical_refresh"].outputs
+
+
+def test_retained_production_binding_accepts_only_reviewed_writer_upgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = "trading_advisor_3000.spark_jobs.moex_contract_economics_job"
+    retained = {
+        "buffer_policy_version": "moex_margin_buffer_policy_none_v2",
+        "model_version": "moex_contract_economics_v6",
+        "sources": {
+            "trading_advisor_3000.product_plane.data_plane.moex.economics": (
+                "43bb93767c59bad210e44bb259ba54fe9d116de6b35d06d920f9c31f861943b3"
+            ),
+            "trading_advisor_3000.product_plane.data_plane.moex.native_history_refresh": (
+                "cad863ae081bcdec5f8e6d0846dc448fe55c8a701dc97f42c155b0af915bc617"
+            ),
+            writer: "57b46f51e95d67c3b617daa72ceeb278b11ee5003e33f7556e39683bcdd22035",
+        },
+    }
+    active = economics_cutover.calculation_policy()
+    accept = economics_cutover._retained_calculation_policy_matches
+    assert accept(retained) and accept(active)
+
+    assert not accept(None)
+    assert not accept({**retained, "model_version": "foreign"})
+    assert not accept({**retained, "buffer_policy_version": "foreign"})
+    for module in retained["sources"]:
+        changed = {**retained, "sources": {**retained["sources"], module: "0" * 64}}
+        assert not accept(changed)
+
+    monkeypatch.setattr(economics_cutover, "calculation_policy", lambda: retained)
+    assert accept(retained)
+    assert not accept(active)
+    unknown_writer = {**active, "sources": {**active["sources"], writer: "0" * 64}}
+    monkeypatch.setattr(economics_cutover, "calculation_policy", lambda: unknown_writer)
+    assert not accept(retained)
 
 
 def _sorted_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:

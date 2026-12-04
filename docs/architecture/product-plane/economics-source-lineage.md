@@ -71,6 +71,39 @@ missing original historical attachments remain an accepted baseline limitation.
 The normal snapshot records acceptance by production parity separately from
 independent formula or exchange-fact certification.
 
+### Reviewed metadata writer compatibility
+
+The 3 December 2026 writer release retains existing economics rows when a
+validated renewal changes only the rule-date label and creation timestamp.
+Its change to persisted metadata leaves money formulas, model version, buffer
+policy, parameter rules and source evidence intact. The 4 December scheduled
+evaluation failed because its retained clone binding fingerprints the complete
+economics writer module. [Writer release](https://github.com/deusexrenovatio-arch/trading-advisor-3000/pull/298)
+
+The existing clone validator recognizes this specific forward transition for
+`trading_advisor_3000.spark_jobs.moex_contract_economics_job`:
+
+- Accepted writer `57b46f51e95d67c3b617daa72ceeb278b11ee5003e33f7556e39683bcdd22035`
+- Runtime writer `661ee457394778971e89b0fa8db7430c9e9dd5546c298d339cf16603b5529e86`
+
+Every other policy field and module digest must match exactly. The retained
+clone binding and owner receipt remain the original evidence for the cloned
+rows. The publication and input checks continue to bind the exact table IDs,
+versions, schema, owner, parameter evidence and digests. A fresh cutover plan
+continues to require its exact executing policy.
+
+A general digest override would admit unrelated writer changes. Reissuing the
+clone binding would alter its historical evidence. The explicit transition
+applies at retained clone admission. Exact policy equality also admits the
+original writer. Retire this transition when the owning clone binding migrates
+to a succeeding accepted policy.
+
+Required proof covers the persisted metadata writer, rejection of unrecognized
+policy changes, and evaluation of the registered Dagster schedule using the
+retained binding. A successful evaluation prepares one scoped RunRequest.
+The schedule evaluator can be verified on read-only production inputs. Live
+nightly acceptance requires a deployed release and a completed Dagster chain.
+
 ## RAW and retained history
 
 Historical RAW restoration columns are replaced only by projections of their
