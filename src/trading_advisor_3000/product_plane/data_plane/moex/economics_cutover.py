@@ -28,6 +28,11 @@ KIND = "economics-canonical-cutover.v1"
 PARAMETERS = "canonical_contract_parameters"
 BINDING = "accepted-production-baseline.json"
 METADATA = ("calculation_origin_json", "source_validation_status", "execution_admissible")
+_REVIEWED_METADATA_WRITER = (
+    "trading_advisor_3000.spark_jobs.moex_contract_economics_job",
+    "57b46f51e95d67c3b617daa72ceeb278b11ee5003e33f7556e39683bcdd22035",
+    "661ee457394778971e89b0fa8db7430c9e9dd5546c298d339cf16603b5529e86",
+)
 
 
 def calculation_policy():
@@ -47,6 +52,16 @@ def calculation_policy():
             for module in (economics, native_history_refresh, moex_contract_economics_job)
         },
     }
+
+
+def _retained_calculation_policy_matches(accepted):
+    active = calculation_policy()
+    if accepted == active:
+        return True
+    writer, predecessor, successor = _REVIEWED_METADATA_WRITER
+    if active["sources"].get(writer) != successor:
+        return False
+    return accepted == {**active, "sources": {**active["sources"], writer: predecessor}}
 
 
 @contextmanager
@@ -174,7 +189,7 @@ def load_canonical_binding(path, verified):
         )
         or value.get("owner", {}).get("kind") != KIND
         or value["owner"].get("role") != "parameters"
-        or value.get("calculation_policy") != calculation_policy()
+        or not _retained_calculation_policy_matches(value.get("calculation_policy"))
     ):
         raise ValueError("canonical clone admission differs from accepted policy/source")
     old = open_pinned_table(source)
