@@ -52,6 +52,7 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     write_delta_table_rows,
 )
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
+    MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
     moex_economics_store_contract,
 )
 from trading_advisor_3000.product_plane.data_plane.schemas import (
@@ -269,7 +270,7 @@ def _write_contract_economics_fixture(canonical_dir: Path) -> None:
                 "assetcode": instrument_id,
                 "economics_session_date": "2026-03-16",
                 "effective_session_date": "2026-03-16",
-                "clearing_type": "tc",
+                "clearing_type": "mc",
                 "effective_from_ts": "2026-03-16T00:00:00Z",
                 "effective_to_ts": None,
                 "min_step": 0.01 if instrument_id == "BR" else 1.0,
@@ -292,7 +293,7 @@ def _write_contract_economics_fixture(canonical_dir: Path) -> None:
                 "maturity_rank": 1,
                 "days_to_expiry": 30,
                 "expiration_date": "2026-06-15",
-                "model_version": "integration-fixture-v1",
+                "model_version": MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
                 "buffer_policy_version": "buffer-v1",
                 "model_quality": "estimated",
                 "source_flags_json": {},

@@ -117,6 +117,9 @@ def test_research_bar_views_persist_usage_contract_without_runtime_masks() -> No
 def test_research_bar_views_persist_execution_economics_contract() -> None:
     columns = research_dataset_store_contract()["research_bar_views"]["columns"]
 
+    assert columns["execution_min_step"] == "double"
+    assert columns["execution_fx_rate_to_rub"] == "double"
+    assert columns["execution_last_settle_price"] == "double"
     assert columns["execution_step_price_rub"] == "double"
     assert columns["execution_lot_volume"] == "double"
     assert columns["execution_tick_value_currency"] == "double"
@@ -124,6 +127,41 @@ def test_research_bar_views_persist_execution_economics_contract() -> None:
     assert columns["execution_margin_buffer_pct"] == "double"
     assert columns["economics_effective_from_ts"] == "timestamp"
     assert columns["economics_model_version"] == "string"
+
+
+def test_continuous_execution_prices_never_fall_back_to_adjusted_prices() -> None:
+    from dataclasses import replace
+
+    view = _view(
+        contour_id="pit_active_front",
+        series_mode="continuous_front",
+        series_id="FUT_BR",
+        contract_id="BR-6.26",
+    )
+    assert view.to_dict()["execution_close"] is None
+    assert replace(view, native_close=118.0).to_dict()["execution_close"] == 118.0
+
+
+def test_research_bar_view_roundtrips_market_parameters() -> None:
+    base = _view(
+        contour_id="pit_active_front",
+        series_mode="continuous_front",
+        series_id="FUT_BR",
+        contract_id="BR-6.26",
+    ).to_dict()
+    parameters = {
+        "execution_min_step": 0.05,
+        "execution_fx_rate_to_rub": 83.4818,
+        "execution_last_settle_price": 99.95,
+        "execution_lot_volume": 1.0,
+        "execution_step_price_rub": 0.50,
+    }
+    payload = ResearchBarView.from_dict({**base, **parameters}).to_dict()
+    assert {key: payload[key] for key in parameters} == parameters
+    legacy = ResearchBarView.from_dict({k: v for k, v in base.items() if k not in parameters})
+    assert legacy.execution_min_step is None
+    assert legacy.execution_fx_rate_to_rub is None
+    assert legacy.execution_last_settle_price is None
 
 
 def test_moex_bar_usage_policy_registry_flags_fail_closed() -> None:

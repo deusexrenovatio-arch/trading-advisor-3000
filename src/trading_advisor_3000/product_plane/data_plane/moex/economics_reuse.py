@@ -20,6 +20,8 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     read_filtered_delta_table_rows,
 )
 
+from .economics import MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, MOEX_MARGIN_BUFFER_POLICY_VERSION
+
 PUBLISHED_REUSE_MAX_SOURCE_AGE_DAYS = 3
 REQUIRED_POSITIVE_FIELDS = (
     "min_step",
@@ -28,6 +30,7 @@ REQUIRED_POSITIVE_FIELDS = (
     "mr1",
     "last_settle_price",
     "step_price_rub",
+    "tick_value_currency",
     "margin_required_estimate",
 )
 
@@ -103,6 +106,58 @@ def _is_positive_finite_number(value: object) -> bool:
     return math.isfinite(number) and number > 0
 
 
+def _reuse_margin_errors(row, session):
+    # The emergency publication age limit does not extend a calibration.
+    errors = []
+    if row["model_version"] != MOEX_CONTRACT_ECONOMICS_MODEL_VERSION:
+        errors.append("model_version")
+    if row["buffer_policy_version"] != MOEX_MARGIN_BUFFER_POLICY_VERSION:
+        errors.append("buffer_policy_version")
+    if str(row["expiration_date"] or "")[:10] < session.isoformat():
+        errors.append("expiration_date")
+    try:
+        flags = json.loads(row["source_flags_json"] or "{}")
+    except (ValueError, TypeError):
+        flags = {}
+    cutoff = _try_parse_utc_timestamp(row["effective_from_ts"])
+    quality = row["model_quality"]
+    required = ["contract_available_ts"]
+    if quality == "official_initial_margin":
+        if row["official_initial_margin"] != row["margin_required_estimate"]:
+            errors.append("official_initial_margin")
+    elif quality in ("calibrated_asset_rank", "calibrated_nearest_rank"):
+        required.extend(("fx_available_ts", "risk_available_from_ts"))
+        rank = row["margin_calibration_rank"]
+        exact = rank == row["maturity_rank"]
+        factor = row["margin_calibration_factor"]
+        formula = row["margin_radius_adjusted"]
+        if not (
+            isinstance(flags, dict)
+            and flags.get("effective_session_source") == "canonical_session_calendar"
+            and row["clearing_type"] == "mc"
+            and str(row["effective_session_date"])[:10] == session.isoformat()
+            and row["margin_calibration_as_of_date"] == row["economics_session_date"]
+            and rank
+            and rank > 0
+            and row["maturity_rank"]
+            and row["maturity_rank"] > 0
+            and exact == (quality == "calibrated_asset_rank")
+            and row["margin_calibration_source"]
+            == ("latest_official_asset_rank" if exact else "latest_official_nearest_rank")
+            and _is_positive_finite_number(factor)
+            and _is_positive_finite_number(formula)
+            and row["margin_required_estimate"] == factor * formula
+        ):
+            errors.append("margin_calibration")
+    else:
+        errors.append("model_quality")
+    for key in required:
+        published = _try_parse_utc_timestamp(flags.get(key)) if isinstance(flags, dict) else None
+        if not published or not cutoff or published > cutoff:
+            errors.append(key)
+    return errors
+
+
 def _published_contract_economics_coverage(
     *,
     canonical_economics_root: Path,
@@ -156,6 +211,18 @@ def _published_contract_economics_coverage(
             "effective_to_ts",
             *REQUIRED_POSITIVE_FIELDS,
             "model_quality",
+            "model_version",
+            "buffer_policy_version",
+            "official_initial_margin",
+            "margin_calibration_as_of_date",
+            "clearing_type",
+            "margin_calibration_factor",
+            "margin_calibration_rank",
+            "maturity_rank",
+            "margin_radius_adjusted",
+            "margin_calibration_source",
+            "expiration_date",
+            "source_flags_json",
         ],
     )
     target_day_start_utc = datetime(
@@ -225,8 +292,7 @@ def _published_contract_economics_coverage(
             for field_name in REQUIRED_POSITIVE_FIELDS
             if not _is_positive_finite_number(row.get(field_name))
         ]
-        if str(row.get("model_quality") or "").strip().lower() == "unavailable":
-            invalid_fields.append("model_quality")
+        invalid_fields.extend(_reuse_margin_errors(row, target_session_date))
         try:
             economics_session_date = date.fromisoformat(
                 str(row.get("economics_session_date") or "")[:10]

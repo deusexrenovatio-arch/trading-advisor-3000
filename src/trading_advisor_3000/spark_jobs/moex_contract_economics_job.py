@@ -61,7 +61,7 @@ _ECONOMICS_FLAGS_SCHEMA = (
     "step_price_rule_id STRING, step_price_rule_validation_method STRING, "
     "step_price_rule_source_document_id STRING, step_price_rule_min_step DOUBLE, "
     "step_price_rule_lot_volume DOUBLE, step_price_rule_tick_value_quote DOUBLE, "
-    "effective_session_source STRING"
+    "effective_session_source STRING, contract_available_ts STRING, fx_available_ts STRING"
 )
 _NATIVE_RULE_ID = r"\A([A-Za-z0-9._]+)-native-history-([0-9]{4}-[0-9]{2}-[0-9]{2})\z"
 
@@ -518,7 +518,6 @@ def _json_safe_value(value: object) -> object:
 
 
 def _contract_specs_frame(spark: object, table_path: Path, *, source_version: int | None = None):
-    from pyspark.sql import Window  # type: ignore[import-not-found]
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
     raw = read_spark_delta(spark, table_path, version=source_version)
@@ -605,16 +604,14 @@ def _contract_specs_frame(spark: object, table_path: Path, *, source_version: in
             ),
         )
         .withColumn("contract_source_hash", F.col("source_document_hash"))
+        .withColumn("__contract_available_ts", _optional_column(raw, "fetched_at_utc", "timestamp"))
         .where(
             F.col("contract_id").isNotNull()
             & F.col("assetcode").isNotNull()
             & F.col("trade_date").isNotNull()
         )
     )
-    rank_window = Window.partitionBy("assetcode", "trade_date").orderBy(
-        F.col("expiration_date").asc_nulls_last(), F.col("contract_id").asc()
-    )
-    return base.withColumn("maturity_rank", F.dense_rank().over(rank_window))
+    return base
 
 
 def _contract_parameter_regimes_frame(
@@ -668,6 +665,22 @@ def _fx_rates_frame(spark: object, table_path: Path):
             F.lower(F.coalesce(_column_or_json(raw, "clearing_type", "clearing"), F.lit("mc"))),
         )
         .withColumn("rate_to_rub", _column_or_json(raw, "rate", "RATE").cast("double"))
+        .withColumn(
+            "__fx_available_ts",
+            F.coalesce(
+                F.to_utc_timestamp(
+                    F.to_timestamp(
+                        F.concat(
+                            F.col("rate_date").cast("string"),
+                            F.lit(" "),
+                            _column_or_json(raw, "trade_time", "tradetime", "TRADETIME"),
+                        )
+                    ),
+                    "Europe/Moscow",
+                ),
+                _optional_column(raw, "fetched_at_utc", "timestamp"),
+            ),
+        )
         .withColumn("base_currency", F.split(F.col("fx_pair"), "/").getItem(0))
         .withColumn("quote_currency", F.split(F.col("fx_pair"), "/").getItem(1))
         .withColumn("source_id", F.col("source_id"))
@@ -693,6 +706,7 @@ def _fx_rates_frame(spark: object, table_path: Path):
         .withColumn("quote_currency", F.lit("RUB"))
         .withColumn("rate_to_rub", F.lit(1.0))
         .withColumn("source_id", F.lit("policy_identity_rate"))
+        .withColumn("__fx_available_ts", F.col("rate_date").cast("timestamp"))
         .withColumn("source_document_hash", F.lit("policy_identity_rate"))
     )
     return (
@@ -703,6 +717,7 @@ def _fx_rates_frame(spark: object, table_path: Path):
             "quote_currency",
             "clearing_type",
             "rate_to_rub",
+            "__fx_available_ts",
             "source_id",
             "source_document_hash",
         )
@@ -867,6 +882,7 @@ def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path:
                 ),
             )
             .withColumn("effective_session_source", F.lit("calendar_day_fallback"))
+            .withColumn("__session_end", F.lit(None).cast("timestamp"))
         )
 
     spark = contract_specs.sparkSession
@@ -876,9 +892,19 @@ def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path:
             F.col("instrument_id").alias("calendar_instrument_id"),
             F.col("session_date").alias("calendar_session_date"),
             F.col("session_open_ts").alias("calendar_session_open_ts"),
+            F.col("session_close_ts").alias("calendar_session_close_ts"),
         )
         .groupBy("calendar_instrument_id", "calendar_session_date")
-        .agg(F.min("calendar_session_open_ts").alias("calendar_session_open_ts"))
+        .agg(
+            F.min("calendar_session_open_ts").alias("calendar_session_open_ts"),
+            F.max("calendar_session_close_ts").alias("calendar_session_close_ts"),
+        )
+        .withColumn(
+            "__next_open",
+            F.lead("calendar_session_open_ts").over(
+                Window.partitionBy("calendar_instrument_id").orderBy("calendar_session_date")
+            ),
+        )
     )
     source_dates = contract_specs.select("instrument_id", "trade_date").distinct()
     session_window = Window.partitionBy(
@@ -899,6 +925,8 @@ def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path:
             F.col("trade_date").alias("__source_trade_date"),
             F.col("calendar_session_date").alias("__effective_session_date"),
             F.col("calendar_session_open_ts").alias("__effective_from_ts"),
+            F.col("calendar_session_close_ts").alias("__session_close"),
+            "__next_open",
         )
         .withColumn(
             "__effective_session_candidate_count",
@@ -953,7 +981,20 @@ def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path:
             )
             .otherwise(F.lit("calendar_day_fallback")),
         )
+        # Intervals are right-open, while a bar ending exactly at the
+        # published close still belongs to this clearing session.
+        .withColumn(
+            "__session_end",
+            F.when(
+                ~calendar_gap_fallback & (F.col("__effective_from_ts") < F.col("__session_close")),
+                F.coalesce(
+                    "__next_open", F.col("__session_close") + F.expr("INTERVAL 1 MICROSECOND")
+                ),
+            ),
+        )
         .drop(
+            "__session_close",
+            "__next_open",
             "__session_instrument_id",
             "__source_trade_date",
             "__effective_session_date",
@@ -969,136 +1010,131 @@ def _with_latest_margin_calibration(
     from pyspark.sql import Window  # type: ignore[import-not-found]
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
-    valid_calibration = (
-        (F.col("official_initial_margin") > F.lit(0.0))
-        & (F.col("margin_radius_adjusted") > F.lit(0.0))
-        & F.col("assetcode").isNotNull()
-        & F.col("maturity_rank").isNotNull()
+    # A configured pin restricts evidence. No source establishes that a
+    # coefficient survives its clearing/effective session. In particular a
+    # final NULL lead timestamp is not a licence to carry it indefinitely.
+    def finite_positive(value):
+        return (value > 0) & (value < float("inf"))
+
+    start, end = F.col("effective_from_ts"), F.col("effective_to_ts")
+    rank = F.col("maturity_rank")
+    official = F.col("official_initial_margin")
+    formula = F.col("margin_radius_adjusted")
+    valid = (
+        (F.col("__contract_available_ts") <= start)
+        & (F.col("expiration_date") >= F.col("effective_session_date"))
+        & (F.col("economics_session_date") <= F.col("effective_session_date"))
+        & (end.isNull() | (start < end))
+        & (F.length(F.trim("assetcode")) > 0)
+        & (F.length(F.trim("clearing_type")) > 0)
     )
-    calibration_inputs = economics.where(valid_calibration)
+    valid_official = valid & finite_positive(official)
+    session_end = _optional_column(economics, "__session_end", "timestamp")
+    valid_formula = (
+        valid
+        & (_optional_column(economics, "effective_session_source") == "canonical_session_calendar")
+        & (session_end > start)
+        & (F.col("clearing_type") == "mc")
+        & finite_positive(formula)
+        & (F.col("__formula_available_ts") <= start)
+        & (rank > 0)
+        & finite_positive(F.col("min_step"))
+        & finite_positive(F.col("lot_volume"))
+        & (F.length(F.trim("quote_currency")) > 0)
+    )
     if margin_calibration_as_of_date is not None:
-        calibration_inputs = calibration_inputs.where(
-            F.col("economics_session_date") == F.lit(margin_calibration_as_of_date)
-        )
-    calibration_as_of = calibration_inputs.agg(
-        F.max("economics_session_date").alias("__calibration_as_of_date")
+        valid_formula &= F.col("economics_session_date") == F.lit(margin_calibration_as_of_date)
+
+    # Window the small daily chain rather than cross-joining all historical
+    # maturities. A candidate is ordered only by rank distance then lower rank.
+    keys = [
+        F.upper("assetcode"),
+        "economics_session_date",
+        "effective_session_date",
+        "clearing_type",
+        "quote_currency",
+        "min_step",
+        "lot_volume",
+    ]
+    donor = valid_official & valid_formula & finite_positive(official / formula)
+    daily = economics.withColumn(
+        "__margin_calibration_pair_rows",
+        F.count(F.when(donor, 1)).over(Window.partitionBy(*keys, rank)),
+    ).withColumn(
+        "__pairs",
+        F.collect_list(
+            F.when(
+                donor,
+                F.struct(
+                    rank.alias("rank"),
+                    start.alias("start"),
+                    end.alias("end"),
+                    (official / formula).alias("factor"),
+                    F.col("__margin_calibration_pair_rows").alias("n"),
+                ),
+            )
+        ).over(Window.partitionBy(*keys)),
     )
-    calibration_lookup = (
-        economics.crossJoin(calibration_as_of)
-        .where(
-            valid_calibration
-            & (F.col("economics_session_date") == F.col("__calibration_as_of_date"))
-        )
-        .select(
-            F.upper(F.col("assetcode")).alias("__calibration_assetcode"),
-            F.col("maturity_rank").cast("int").alias("__calibration_rank"),
-            F.col("__calibration_as_of_date"),
-            (F.col("official_initial_margin") / F.col("margin_radius_adjusted")).alias(
-                "__calibration_factor"
+    eligible = F.filter(
+        F.col("__pairs"), lambda p: (p.start <= start) & (p.end.isNull() | (start < p.end))
+    )
+    ordered = F.array_sort(
+        F.transform(
+            eligible,
+            lambda p: F.struct(
+                F.abs(rank - p.rank).alias("distance"), p.rank.alias("rank"), p.alias("pair")
             ),
         )
-        .groupBy(
-            "__calibration_assetcode",
-            "__calibration_rank",
-            "__calibration_as_of_date",
-        )
-        .agg(
-            F.count(F.lit(1)).alias("__margin_calibration_pair_rows"),
-            F.min("__calibration_factor").alias("__calibration_factor"),
-        )
     )
-    candidates = (
-        economics.alias("target")
-        .join(
-            F.broadcast(calibration_lookup).alias("calibration"),
-            F.upper(F.col("target.assetcode")) == F.col("calibration.__calibration_assetcode"),
-            "left",
-        )
-        .select(
-            "target.*",
-            F.col("calibration.__calibration_assetcode"),
-            F.col("calibration.__calibration_rank"),
-            F.col("calibration.__calibration_as_of_date"),
-            F.col("calibration.__calibration_factor"),
-            F.col("calibration.__margin_calibration_pair_rows"),
-        )
-    )
-    choice_window = Window.partitionBy(
-        "contract_id",
-        "economics_session_date",
-        "clearing_type",
-    ).orderBy(
-        F.abs(F.col("maturity_rank") - F.col("__calibration_rank")).asc_nulls_last(),
-        F.col("__calibration_rank").asc_nulls_last(),
-    )
-    selected = (
-        candidates.withColumn(
-            "__margin_calibration_choice",
-            F.row_number().over(choice_window),
-        )
-        .where(F.col("__margin_calibration_choice") == F.lit(1))
-        .drop("__margin_calibration_choice")
-    )
-    calibration_source = (
-        F.when(F.col("__calibration_factor").isNull(), F.lit(None).cast("string"))
-        .when(
-            F.col("maturity_rank") == F.col("__calibration_rank"),
-            F.lit("latest_official_asset_rank"),
-        )
-        .otherwise(F.lit("latest_official_nearest_rank"))
-    )
-    margin_required = (
+    selected = daily.withColumn(
+        "__selected",
         F.when(
-            F.col("official_initial_margin") > F.lit(0.0),
-            F.col("official_initial_margin"),
-        )
-        .when(
-            (F.col("margin_radius_adjusted") > F.lit(0.0))
-            & (F.col("__calibration_factor") > F.lit(0.0)),
-            F.col("margin_radius_adjusted") * F.col("__calibration_factor"),
-        )
-        .otherwise(F.lit(None).cast("double"))
+            valid_formula & ~F.coalesce(valid_official, F.lit(False)) & (F.size(ordered) > 0),
+            F.element_at(ordered, 1).pair,
+        ),
+    ).withColumn(
+        "__pair",
+        F.when(
+            (F.col("__selected.n") == 1) & finite_positive(formula * F.col("__selected.factor")),
+            F.col("__selected"),
+        ),
     )
-    model_quality = (
-        F.when(margin_required.isNull(), F.lit("unavailable"))
-        .when(
-            F.col("official_initial_margin") > F.lit(0.0),
-            F.lit("official_initial_margin"),
-        )
-        .when(
-            calibration_source == F.lit("latest_official_asset_rank"),
-            F.lit("calibrated_asset_rank"),
-        )
-        .when(
-            calibration_source == F.lit("latest_official_nearest_rank"),
-            F.lit("calibrated_nearest_rank"),
-        )
-        .otherwise(F.lit("unavailable"))
-    )
+    pair = F.col("__pair")
+    exact = rank == pair.rank
+    required = F.when(valid_official, official).otherwise(formula * pair.factor)
     return (
-        selected.withColumn(
-            "margin_calibration_factor",
-            F.col("__calibration_factor").cast("double"),
-        )
+        selected.withColumn("margin_required_estimate", required)
+        .withColumn("margin_required_no_buffer", F.col("margin_required_estimate"))
+        .withColumn("margin_buffer_pct", F.lit(0.0))
+        .withColumn("margin_calibration_factor", pair.factor.cast("double"))
+        .withColumn("margin_calibration_rank", pair.rank.cast("int"))
         .withColumn(
             "margin_calibration_as_of_date",
-            F.col("__calibration_as_of_date").cast("date"),
+            F.when(pair.isNotNull(), F.col("economics_session_date").cast("date")),
         )
         .withColumn(
-            "margin_calibration_rank",
-            F.col("__calibration_rank").cast("int"),
+            "margin_calibration_source",
+            F.when(exact, "latest_official_asset_rank").when(
+                pair.isNotNull(), "latest_official_nearest_rank"
+            ),
         )
-        .withColumn("margin_calibration_source", calibration_source)
-        .withColumn("margin_required_no_buffer", margin_required)
-        .withColumn("margin_buffer_pct", F.lit(0.0).cast("double"))
-        .withColumn("margin_required_estimate", margin_required)
-        .withColumn("model_quality", model_quality)
-        .drop(
-            "__calibration_assetcode",
-            "__calibration_rank",
-            "__calibration_as_of_date",
-            "__calibration_factor",
+        .withColumn(
+            "model_quality",
+            F.when(valid_official, "official_initial_margin")
+            .when(exact, "calibrated_asset_rank")
+            .when(pair.isNotNull(), "calibrated_nearest_rank")
+            .otherwise("unavailable"),
         )
+        .withColumn("official_initial_margin", F.when(valid_official, official))
+        .withColumn(
+            "effective_to_ts",
+            F.least(
+                end,
+                pair.end,
+                F.when(pair.isNotNull(), session_end),
+            ),
+        )
+        .drop("__pairs", "__selected", "__pair")
     )
 
 
@@ -1202,6 +1238,17 @@ def _economics_frame(
         contract_specs,
         canonical_session_calendar_path=canonical_session_calendar_path,
     )
+    # Do not let a contract disclosed after the cutoff change the relative
+    # ranks of contracts whose specifications were available at the time.
+    timely = (F.col("__contract_available_ts") <= F.col("effective_from_ts")) & (
+        F.col("expiration_date") >= F.col("effective_session_date")
+    )
+    rank_window = Window.partitionBy("assetcode", "trade_date").orderBy(
+        timely.desc_nulls_last(), "expiration_date", "contract_id"
+    )
+    contract_specs = contract_specs.withColumn(
+        "maturity_rank", F.when(timely, F.dense_rank().over(rank_window))
+    )
     fx_priority = (
         F.when(F.col("clearing_type") == F.lit("tc"), F.lit(1))
         .when(F.col("clearing_type") == F.lit("mc"), F.lit(2))
@@ -1241,8 +1288,8 @@ def _economics_frame(
             "left",
         )
     )
-    future_available_ts = F.col("risk.__risk_available_from_ts")
-    future_values = {
+    risk_available_ts = F.col("risk.__risk_available_from_ts")
+    risk_values = {
         name: F.col(f"risk.{name}")
         for name in (
             "mr1",
@@ -1254,54 +1301,48 @@ def _economics_frame(
             "source_staticparams_hash",
         )
     }
-    future_eligible = (future_available_ts <= F.col("spec_risk.effective_from_ts")) & (
+    risk_eligible = (risk_available_ts <= F.col("spec_risk.effective_from_ts")) & (
         F.col("risk.mr1") > F.lit(0.0)
     )
     if {"__limits_history", "__static_history"}.issubset(risk_parameters.columns):
-        # Daily rows remain latest/day. Only launch fallback consults compact
-        # source history before its publication cutoff; never a raw cross join.
+        # Revisions can arrive late even on a prior risk date. Apply the
+        # publication cutoff before choosing every daily snapshot.
         cutoff = F.col("spec_risk.effective_from_ts")
         risk_candidates = risk_candidates.withColumn(
             "__published_limits_snapshot",
-            F.when(
-                ~prior_risk,
-                F.element_at(
-                    F.sort_array(
-                        F.filter(
-                            F.col("risk.__limits_history"),
-                            lambda snapshot: (
-                                (snapshot.available_from_ts <= cutoff) & (snapshot.mr1 > F.lit(0.0))
-                            ),
-                        )
-                    ),
-                    -1,
+            F.element_at(
+                F.sort_array(
+                    F.filter(
+                        F.col("risk.__limits_history"),
+                        lambda snapshot: (
+                            (snapshot.available_from_ts <= cutoff) & (snapshot.mr1 > F.lit(0.0))
+                        ),
+                    )
                 ),
+                -1,
             ),
         ).withColumn(
             "__published_static_snapshot",
-            F.when(
-                ~prior_risk,
-                F.element_at(
-                    F.sort_array(
-                        F.filter(
-                            F.col("risk.__static_history"),
-                            lambda snapshot: snapshot.available_from_ts <= cutoff,
-                        )
-                    ),
-                    -1,
+            F.element_at(
+                F.sort_array(
+                    F.filter(
+                        F.col("risk.__static_history"),
+                        lambda snapshot: snapshot.available_from_ts <= cutoff,
+                    )
                 ),
+                -1,
             ),
         )
         limits_snapshot = F.col("__published_limits_snapshot")
         static_snapshot = F.col("__published_static_snapshot")
-        future_available_ts = F.greatest(
+        risk_available_ts = F.greatest(
             limits_snapshot.available_from_ts, static_snapshot.available_from_ts
         )
-        future_eligible = limits_snapshot.isNotNull() & (
+        risk_eligible = limits_snapshot.isNotNull() & (
             ~F.coalesce(F.size(F.col("risk.__static_history")) > F.lit(0), F.lit(False))
             | static_snapshot.isNotNull()
         )
-        future_values = {
+        risk_values = {
             "mr1": limits_snapshot.mr1,
             "mr2": limits_snapshot.mr2,
             "mr3": limits_snapshot.mr3,
@@ -1312,16 +1353,14 @@ def _economics_frame(
             "source_limits_hash": limits_snapshot.source_hash,
             "source_staticparams_hash": static_snapshot.source_hash,
         }
-    for name, future_value in future_values.items():
-        risk_candidates = risk_candidates.withColumn(
-            f"__selected_{name}", F.when(prior_risk, F.col(f"risk.{name}")).otherwise(future_value)
-        )
+    for name, risk_value in risk_values.items():
+        risk_candidates = risk_candidates.withColumn(f"__selected_{name}", risk_value)
     risk_candidates = risk_candidates.withColumn(
         "__selected_available_from_ts",
-        F.when(prior_risk, F.col("risk.__risk_available_from_ts")).otherwise(future_available_ts),
+        risk_available_ts,
     )
     risk_for_economics = (
-        risk_candidates.where(F.col("risk.assetcode").isNull() | prior_risk | future_eligible)
+        risk_candidates.where(F.col("risk.assetcode").isNull() | risk_eligible)
         .withColumn(
             "__risk_rank",
             F.row_number().over(
@@ -1345,7 +1384,7 @@ def _economics_frame(
             F.col("spec_risk.assetcode").alias("__risk_contract_assetcode"),
             F.col("risk.assetcode").alias("assetcode"),
             F.col("risk.risk_session_date").alias("risk_session_date"),
-            *[F.col(f"__selected_{name}").alias(name) for name in future_values],
+            *[F.col(f"__selected_{name}").alias(name) for name in risk_values],
             F.col("__selected_available_from_ts").alias("__risk_available_from_ts"),
             F.when(
                 F.col("risk.risk_session_date") > F.col("spec_risk.trade_date"),
@@ -1399,9 +1438,14 @@ def _economics_frame(
     resolved_quote_currency = F.coalesce(
         F.col("rule.rule_quote_currency"), F.col("spec.quote_currency")
     )
+    uses_rule = F.col("rule.rule_id").isNotNull()
+    fx_available = F.when(uses_rule, F.col("step_fx.__fx_available_ts")).otherwise(
+        F.col("fx.__fx_available_ts")
+    )
     resolved_fx_rate = F.when(
-        F.col("rule.rule_id").isNotNull(), F.col("step_fx.rate_to_rub")
-    ).otherwise(F.col("fx.rate_to_rub"))
+        fx_available <= F.col("spec.effective_from_ts"),
+        F.when(uses_rule, F.col("step_fx.rate_to_rub")).otherwise(F.col("fx.rate_to_rub")),
+    )
     rule_min_step_matches = F.col("spec.min_step").isNotNull() & (
         F.abs(F.col("spec.min_step") - F.col("rule.rule_min_step")) <= F.lit(1e-12)
     )
@@ -1409,16 +1453,35 @@ def _economics_frame(
         F.abs(F.col("spec.lot_volume") - F.col("rule.rule_lot_volume")) <= F.lit(1e-12)
     )
     rule_parameters_match = rule_min_step_matches & rule_lot_volume_matches
+    # MOEX STEPPRICE and step_price_clr have scale 5. Decimal multiplication
+    # avoids binary tie drift, e.g. 0.01 * 83.7995 rounds up to 0.83800.
     rule_step_price_rub = F.when(
         rule_parameters_match,
-        F.col("rule.rule_tick_value_quote") * F.col("step_fx.rate_to_rub"),
-    ).otherwise(F.lit(None).cast("double"))
-    step_price_rub = F.when(
-        F.col("spec.official_step_price") > F.lit(0.0),
-        F.col("spec.official_step_price"),
-    ).otherwise(rule_step_price_rub)
+        F.round(
+            F.col("rule.rule_tick_value_quote").cast("decimal(18,9)")
+            * resolved_fx_rate.cast("decimal(18,9)"),
+            5,
+        ).cast("double"),
+    )
+    # The dated official reference is a TC observation. A validated quote
+    # tick and MC FX determine the next-session value. Keep the TC reference
+    # and its separate validation in the canonical record.
+    official = F.col("spec.official_step_price")
+    dated_tc = (F.col("rule.rule_validation_method") == "dated_official_tc") & (
+        resolved_quote_currency != "RUB"
+    )
+    official_valid = (
+        (official > 0)
+        & (official < float("inf"))
+        & (F.col("spec.__contract_available_ts") <= F.col("spec.effective_from_ts"))
+        & (
+            ~F.coalesce(dated_tc, F.lit(False))
+            | (official.cast("decimal(24,12)") == rule_step_price_rub.cast("decimal(24,12)"))
+        )
+    )
+    step_price_rub = F.when(official_valid, official).otherwise(rule_step_price_rub)
     step_price_source = (
-        F.when(F.col("spec.official_step_price") > F.lit(0.0), F.lit("moex_stepprice"))
+        F.when(official_valid, F.lit("moex_stepprice"))
         .when(rule_step_price_rub > F.lit(0.0), F.lit("contract_parameter_regime"))
         .otherwise(F.lit("unavailable"))
     )
@@ -1460,10 +1523,13 @@ def _economics_frame(
         )
         .otherwise(F.lit(None).cast("double"))
     )
-    tick_value_currency = F.when(
-        F.upper(resolved_quote_currency) == F.lit("RUB"),
-        step_price_rub,
-    ).otherwise(step_price_rub / resolved_fx_rate)
+    tick_value_currency = (
+        F.when(
+            rule_parameters_match & step_price_rub.isNotNull(), F.col("rule.rule_tick_value_quote")
+        )
+        .when(F.upper(resolved_quote_currency) == F.lit("RUB"), step_price_rub)
+        .otherwise(step_price_rub / resolved_fx_rate)
+    )
     linked_assetcodes = sorted(MOEX_FX_OR_USD_LINKED_ASSETS)
     currency_radius_applies = (F.upper(resolved_quote_currency) != F.lit("RUB")) | F.upper(
         F.col("spec.assetcode")
@@ -1513,6 +1579,8 @@ def _economics_frame(
                     F.col("rule.rule_lot_volume").alias("step_price_rule_lot_volume"),
                     F.col("rule.rule_tick_value_quote").alias("step_price_rule_tick_value_quote"),
                     F.col("spec.effective_session_source").alias("effective_session_source"),
+                    F.col("spec.__contract_available_ts").alias("contract_available_ts"),
+                    fx_available.alias("fx_available_ts"),
                 )
             ),
         )
@@ -1567,6 +1635,17 @@ def _economics_frame(
         "margin_required_no_buffer",
         "margin_buffer_pct",
         F.col("margin_required_no_buffer").alias("margin_required_estimate"),
+        F.col("spec.__session_end").alias("__session_end"),
+        F.col("spec.effective_session_source").alias("effective_session_source"),
+        F.col("spec.__contract_available_ts").alias("__contract_available_ts"),
+        F.when(
+            fx_available.isNotNull() & F.col("risk.__risk_available_from_ts").isNotNull(),
+            F.greatest(
+                fx_available,
+                F.col("risk.__risk_available_from_ts"),
+                F.col("spec.__contract_available_ts"),
+            ),
+        ).alias("__formula_available_ts"),
         F.col("spec.maturity_rank").cast("int").alias("maturity_rank"),
         F.col("days_to_expiry").alias("days_to_expiry"),
         F.col("spec.expiration_date").alias("expiration_date"),
@@ -1610,7 +1689,9 @@ def _missing_input_counts(economics) -> dict[str, int]:
         *(
             F.sum(
                 F.when(
-                    F.col(column_name).isNull() | (F.col(column_name) <= F.lit(0)),
+                    F.col(column_name).isNull()
+                    | (F.col(column_name) <= F.lit(0))
+                    | (F.col(column_name) >= F.lit(float("inf"))),
                     1,
                 ).otherwise(0)
             ).alias(field_name)
@@ -1654,7 +1735,7 @@ def _fail_closed_on_missing_inputs(
         valid_model = (
             F.col("model_quality").isin("calibrated_asset_rank", "calibrated_nearest_rank")
             & (F.col("margin_calibration_as_of_date") == F.lit(margin_calibration_as_of_date))
-            & (F.col("margin_calibration_as_of_date") <= F.col("economics_session_date"))
+            & (F.col("margin_calibration_as_of_date") == F.col("economics_session_date"))
             & (F.col("margin_calibration_factor") > F.lit(0.0))
             & (F.col("margin_calibration_factor") < F.lit(float("inf")))
             & (F.col("margin_required_estimate") > F.lit(0.0))

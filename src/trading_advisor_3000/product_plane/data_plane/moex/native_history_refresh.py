@@ -28,7 +28,7 @@ from .contract_parameter_continuation import (
     bind_contract_parameter_input,
     validate_contract_parameter_evidence,
 )
-from .economics import MoexContractParameterRegime
+from .economics import MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, MoexContractParameterRegime
 from .iss_client import FuturesContractSnapshot
 
 HISTORY_SOURCE = "moex_iss_history_forts_securities_unmodified"
@@ -697,7 +697,7 @@ def refresh_native_history_support(
                     source_document_hash=provenance["original_history_hash"],
                     description_hash=provenance["description_hash"],
                     archived_description=provenance.get("archived_description"),
-                    method_version="moex_contract_economics_v6",
+                    method_version=MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
                     canonical_binding_sha256=verified["canonical_binding"]["binding_sha256"],
                     regimes_sha256=verified["regimes_sha256"],
                     dated_official_tc_evidence_sha256=verified["dated_official_tc_evidence_sha256"],

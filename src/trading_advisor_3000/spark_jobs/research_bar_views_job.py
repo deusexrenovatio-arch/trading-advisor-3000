@@ -22,6 +22,9 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     delta_table_columns,
     has_delta_log,
 )
+from trading_advisor_3000.product_plane.data_plane.moex.economics import (
+    MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+)
 from trading_advisor_3000.product_plane.research.admission import admitted_compute
 from trading_advisor_3000.product_plane.research.datasets import (
     ContinuousFrontPolicy,
@@ -310,6 +313,7 @@ def _canonical_provenance_frame(spark: object, table_path: Path):
         F.col("ts").alias("prov_ts"),
         F.col("bar_start_ts").cast("timestamp").alias("bar_start_ts"),
         F.col("bar_end_ts").cast("timestamp").alias("bar_end_ts"),
+        _optional_casted_column(provenance, ("source_interval",), "int").alias("source_interval"),
         F.col("session_interval_id").cast("string").alias("provenance_session_interval_id"),
         _optional_bool_column(
             provenance, ("is_boundary_bar", "boundary_bar", "boundary_marker")
@@ -763,43 +767,62 @@ def _with_execution_economics(
     dataframe,
     canonical_contract_economics_path: Path | None,
     contract_column: str,
-    ts_column: str = "ts",
 ):
     from pyspark.sql import Window  # type: ignore[import-not-found]
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
     if canonical_contract_economics_path is None:
         return (
-            dataframe.withColumn("execution_step_price_rub", F.lit(None).cast("double"))
+            dataframe.withColumn("execution_min_step", F.lit(None).cast("double"))
+            .withColumn("execution_fx_rate_to_rub", F.lit(None).cast("double"))
+            .withColumn("execution_last_settle_price", F.lit(None).cast("double"))
+            .withColumn("execution_step_price_rub", F.lit(None).cast("double"))
             .withColumn("execution_lot_volume", F.lit(None).cast("double"))
             .withColumn("execution_tick_value_currency", F.lit(None).cast("double"))
             .withColumn("execution_margin_required_estimate", F.lit(None).cast("double"))
             .withColumn("execution_margin_buffer_pct", F.lit(None).cast("double"))
             .withColumn("economics_effective_from_ts", F.lit(None).cast("timestamp"))
+            .withColumn("economics_effective_to_ts", F.lit(None).cast("timestamp"))
             .withColumn("economics_model_version", F.lit(None).cast("string"))
         )
 
-    economics = read_spark_delta(spark, str(canonical_contract_economics_path)).select(
+    source = read_spark_delta(spark, str(canonical_contract_economics_path))
+    current_model = F.lit(MOEX_CONTRACT_ECONOMICS_MODEL_VERSION)
+    economics = source.where(
+        (F.col("model_version") != current_model) | (F.col("clearing_type") == "mc")
+    ).select(
         F.col("contract_id").alias("econ_contract_id"),
         F.regexp_replace(F.col("contract_id").cast("string"), "@MOEX$", "").alias(
             "econ_contract_join_key"
         ),
         F.col("effective_from_ts").alias("econ_effective_from_ts"),
         F.col("effective_to_ts").alias("econ_effective_to_ts"),
+        F.col("min_step").alias("execution_min_step"),
+        F.col("fx_rate_to_rub").alias("execution_fx_rate_to_rub"),
+        F.col("last_settle_price").alias("execution_last_settle_price"),
         F.col("step_price_rub").alias("execution_step_price_rub"),
         F.col("lot_volume").alias("execution_lot_volume"),
         F.col("tick_value_currency").alias("execution_tick_value_currency"),
         F.col("margin_required_estimate").alias("execution_margin_required_estimate"),
         F.col("margin_buffer_pct").alias("execution_margin_buffer_pct"),
         F.col("effective_from_ts").alias("economics_effective_from_ts"),
+        F.col("effective_to_ts").alias("economics_effective_to_ts"),
         F.col("model_version").alias("economics_model_version"),
     )
-    join_ts = F.col(ts_column)
-    if "timeframe" in dataframe.columns and "bar_end_ts" in dataframe.columns:
+    # Fills use the closed bar. Daily ISS labels extend beyond the end of
+    # trading, while the session attached to a weekly label is its first day.
+    join_ts = F.col("bar_end_ts")
+    if "session_close_ts" in dataframe.columns:
         join_ts = F.when(
-            (F.col("timeframe") == F.lit("1w")) & F.col("bar_end_ts").isNotNull(),
-            F.col("bar_end_ts"),
-        ).otherwise(F.col(ts_column))
+            ~F.col("timeframe").isin(*WEEKLY_TIMEFRAMES) & (F.col("session_close_ts") < join_ts),
+            F.col("session_close_ts"),
+        ).otherwise(join_ts)
+    matches = Window.partitionBy(F.col("bar.__economics_bar_row_id"))
+    # Preserve the historical projection only for signal-only replay. A
+    # monetary interval may never be selected by arbitrary tie-breaking.
+    ambiguous = (F.count("*").over(matches) > 1) & F.max(
+        F.col("econ.economics_model_version") == current_model
+    ).over(matches)
     bar_frame = dataframe.withColumn("__economics_join_ts", join_ts).withColumn(
         "__economics_bar_row_id", F.monotonically_increasing_id()
     )
@@ -820,24 +843,50 @@ def _with_execution_economics(
         )
         .withColumn(
             "__economics_asof_rank",
-            F.row_number().over(
-                Window.partitionBy(F.col("bar.__economics_bar_row_id")).orderBy(
-                    F.col("econ.econ_effective_from_ts").desc_nulls_last()
+            F.when(ambiguous, F.raise_error("ambiguous execution economics")).otherwise(
+                F.row_number().over(
+                    matches.orderBy(F.col("econ.econ_effective_from_ts").desc_nulls_last())
                 )
             ),
         )
         .where(F.col("__economics_asof_rank") == F.lit(1))
         .select(
             F.col("bar.*"),
+            F.col("econ.execution_min_step"),
+            F.col("econ.execution_fx_rate_to_rub"),
+            F.col("econ.execution_last_settle_price"),
             F.col("econ.execution_step_price_rub"),
             F.col("econ.execution_lot_volume"),
             F.col("econ.execution_tick_value_currency"),
             F.col("econ.execution_margin_required_estimate"),
             F.col("econ.execution_margin_buffer_pct"),
             F.col("econ.economics_effective_from_ts"),
+            F.col("econ.economics_effective_to_ts"),
             F.col("econ.economics_model_version"),
         )
         .drop("__economics_bar_row_id", "__economics_join_ts")
+    )
+
+
+def _scheduled_roll_exit(bars):
+    """Match the planned last eligible source bucket, never the last observed bar."""
+    from pyspark.sql import functions as F
+
+    planned = _optional_casted_column(bars, ("planned_roll_exit_date",), "date")
+    width = F.col("source_interval") * 60
+    close = F.col("session_close_ts").cast("long")
+    end = F.col("bar_end_ts").cast("long") + 1  # inclusive ISS END
+    # Intraday canonicalization admits only complete source buckets ending
+    # inside the session. A native daily ISS label ends at Moscow midnight.
+    intraday = F.when(F.col("source_interval").isin(1, 10, 60), end == close - F.pmod(close, width))
+    midnight = F.to_utc_timestamp(
+        F.date_add(F.col("session_date"), 1).cast("timestamp"), MOEX_SESSION_TIMEZONE
+    ).cast("long")
+    daily = (F.col("timeframe") == "1d") & (F.col("source_interval") == 1440)
+    return F.coalesce(
+        (F.col("session_date") == planned)
+        & F.when(daily, (end == midnight) & (end >= close)).otherwise(intraday),
+        F.lit(False),
     )
 
 
@@ -1013,12 +1062,17 @@ def _native_bar_views(
         F.lit("").alias("adjustment_mode"),
         F.lit(0.0).alias("cumulative_additive_offset"),
         F.lit(None).cast("double").alias("ratio_factor"),
+        F.lit(False).alias("execution_roll_exit"),
+        "execution_min_step",
+        "execution_fx_rate_to_rub",
+        "execution_last_settle_price",
         "execution_step_price_rub",
         "execution_lot_volume",
         "execution_tick_value_currency",
         "execution_margin_required_estimate",
         "execution_margin_buffer_pct",
         "economics_effective_from_ts",
+        "economics_effective_to_ts",
         "economics_model_version",
     )
     base = _with_l0_metrics(
@@ -1154,6 +1208,16 @@ def _pit_active_front_bar_views(
         "adjustment_mode",
         "cumulative_additive_offset",
         "ratio_factor",
+        _scheduled_roll_exit(bars).alias("execution_roll_exit"),
+        _optional_casted_column(bars, ("execution_min_step",), "double").alias(
+            "execution_min_step"
+        ),
+        _optional_casted_column(bars, ("execution_fx_rate_to_rub",), "double").alias(
+            "execution_fx_rate_to_rub"
+        ),
+        _optional_casted_column(bars, ("execution_last_settle_price",), "double").alias(
+            "execution_last_settle_price"
+        ),
         _optional_casted_column(bars, ("execution_step_price_rub",), "double").alias(
             "execution_step_price_rub"
         ),
@@ -1171,6 +1235,9 @@ def _pit_active_front_bar_views(
         ),
         _optional_casted_column(bars, ("economics_effective_from_ts",), "timestamp").alias(
             "economics_effective_from_ts"
+        ),
+        _optional_casted_column(bars, ("economics_effective_to_ts",), "timestamp").alias(
+            "economics_effective_to_ts"
         ),
         _optional_casted_column(bars, ("economics_model_version",), "string").alias(
             "economics_model_version"

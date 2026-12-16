@@ -39,7 +39,7 @@ def test_moex_canonical_refresh_declares_all_supporting_sidecars() -> None:
     assert "canonical_session_intervals.delta" in specs["moex_canonical_refresh"].outputs
 
 
-def test_retained_production_binding_accepts_only_reviewed_writer_upgrade(
+def test_retained_v6_production_binding_requires_new_calculation_admission(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     writer = "trading_advisor_3000.spark_jobs.moex_contract_economics_job"
@@ -58,7 +58,8 @@ def test_retained_production_binding_accepts_only_reviewed_writer_upgrade(
     }
     active = economics_cutover.calculation_policy()
     accept = economics_cutover._retained_calculation_policy_matches
-    assert accept(retained) and accept(active)
+    assert not accept(retained)
+    assert accept(active)
 
     assert not accept(None)
     assert not accept({**retained, "model_version": "foreign"})

@@ -67,8 +67,23 @@ class ResearchBarView:
     bar_usage_profile: str = "regular_trading"
     bar_usage_flags: int = 127
     bar_usage_policy_id: str = "moex_bar_usage_v1"
+    execution_roll_exit: bool | None = None
+    execution_min_step: float | None = None
+    execution_fx_rate_to_rub: float | None = None
+    execution_last_settle_price: float | None = None
+    economics_effective_to_ts: str | None = None
 
     def to_dict(self) -> dict[str, object]:
+        def native_price(native: float | None, signal: float) -> float | None:
+            if self.series_mode == "continuous_front" or native is not None:
+                return native
+            return signal
+
+        def execution_price(
+            execution: float | None, native: float | None, signal: float
+        ) -> float | None:
+            return execution if execution is not None else native_price(native, signal)
+
         return {
             "dataset_version": self.dataset_version,
             "contour_id": self.contour_id,
@@ -108,10 +123,10 @@ class ResearchBarView:
             "is_first_bar_after_roll": self.is_first_bar_after_roll,
             "bars_since_roll": self.bars_since_roll,
             "price_space": self.price_space,
-            "native_open": self.native_open if self.native_open is not None else self.open,
-            "native_high": self.native_high if self.native_high is not None else self.high,
-            "native_low": self.native_low if self.native_low is not None else self.low,
-            "native_close": self.native_close if self.native_close is not None else self.close,
+            "native_open": native_price(self.native_open, self.open),
+            "native_high": native_price(self.native_high, self.high),
+            "native_low": native_price(self.native_low, self.low),
+            "native_close": native_price(self.native_close, self.close),
             "continuous_open": self.continuous_open
             if self.continuous_open is not None
             else self.open,
@@ -122,18 +137,21 @@ class ResearchBarView:
             "continuous_close": self.continuous_close
             if self.continuous_close is not None
             else self.close,
-            "execution_open": self.execution_open if self.execution_open is not None else self.open,
-            "execution_high": self.execution_high if self.execution_high is not None else self.high,
-            "execution_low": self.execution_low if self.execution_low is not None else self.low,
-            "execution_close": self.execution_close
-            if self.execution_close is not None
-            else self.close,
+            "execution_open": execution_price(self.execution_open, self.native_open, self.open),
+            "execution_high": execution_price(self.execution_high, self.native_high, self.high),
+            "execution_low": execution_price(self.execution_low, self.native_low, self.low),
+            "execution_close": execution_price(self.execution_close, self.native_close, self.close),
+            "execution_roll_exit": self.execution_roll_exit,
+            "execution_min_step": self.execution_min_step,
+            "execution_fx_rate_to_rub": self.execution_fx_rate_to_rub,
+            "execution_last_settle_price": self.execution_last_settle_price,
             "execution_step_price_rub": self.execution_step_price_rub,
             "execution_lot_volume": self.execution_lot_volume,
             "execution_tick_value_currency": self.execution_tick_value_currency,
             "execution_margin_required_estimate": self.execution_margin_required_estimate,
             "execution_margin_buffer_pct": self.execution_margin_buffer_pct,
             "economics_effective_from_ts": self.economics_effective_from_ts,
+            "economics_effective_to_ts": self.economics_effective_to_ts,
             "economics_model_version": self.economics_model_version,
             "previous_contract_id": self.previous_contract_id,
             "candidate_contract_id": self.candidate_contract_id,
@@ -231,6 +249,21 @@ class ResearchBarView:
             execution_close=None
             if payload.get("execution_close") is None
             else float(payload["execution_close"]),
+            execution_roll_exit=None
+            if payload.get("execution_roll_exit") is None
+            else bool(payload["execution_roll_exit"]),
+            execution_min_step=None
+            if payload.get("execution_min_step") is None
+            else float(payload["execution_min_step"]),
+            execution_fx_rate_to_rub=None
+            if payload.get("execution_fx_rate_to_rub") is None
+            else float(payload["execution_fx_rate_to_rub"]),
+            execution_last_settle_price=None
+            if payload.get("execution_last_settle_price") is None
+            else float(payload["execution_last_settle_price"]),
+            economics_effective_to_ts=None
+            if payload.get("economics_effective_to_ts") is None
+            else str(payload["economics_effective_to_ts"]),
             execution_step_price_rub=None
             if payload.get("execution_step_price_rub") is None
             else float(payload["execution_step_price_rub"]),
