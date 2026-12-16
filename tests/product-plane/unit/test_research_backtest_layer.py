@@ -395,6 +395,13 @@ def test_backtest_store_contract_contains_stage5_artifacts() -> None:
     } <= set(contract["research_backtest_batches"]["columns"])
 
 
+def test_execution_frame_never_uses_adjusted_prices_when_native_quotes_are_missing() -> None:
+    signal = pd.DataFrame({"close": [100.0], "open": [99.0]})
+    execution = loaders._build_execution_frame(signal, series_mode="continuous_front")
+    assert execution[["open", "close"]].isna().all().all()
+    assert signal["close"].tolist() == [100.0]
+
+
 def test_backtest_loader_uses_native_delta_projection_without_python_row_reload(
     tmp_path: Path,
 ) -> None:
@@ -450,6 +457,10 @@ def test_backtest_loader_uses_native_delta_projection_without_python_row_reload(
                 "session_date": "2026-04-01",
                 "session_open_ts": "2026-04-01T07:00:00Z",
                 "session_close_ts": "2026-04-01T21:00:00Z",
+                "execution_min_step": 0.05,
+                "execution_fx_rate_to_rub": 83.4818,
+                "execution_last_settle_price": 99.95,
+                "bar_usage_flags": 5,
                 "active_contract_id": "BR-6.26",
                 "bar_index": 0,
                 "slice_role": "analysis",
@@ -574,6 +585,13 @@ def test_backtest_loader_uses_native_delta_projection_without_python_row_reload(
     assert frames[0].series_mode == "contract"
     frame = frames[0].frame
     assert len(frame) == 1
+    execution = frames[0].execution_frame
+    assert execution is not None
+    assert execution["execution_min_step"].tolist() == [0.05]
+    assert execution["execution_fx_rate_to_rub"].tolist() == [83.4818]
+    assert execution["execution_last_settle_price"].tolist() == [99.95]
+    assert execution["bar_usage_flags"].tolist() == [5]
+    assert execution["volume"].tolist() == [10_000]
     assert frame["close"].tolist() == [100.0]
     assert {"close", "rsi_14", "distance_to_session_vwap"} <= set(frame.columns)
     assert {
@@ -581,6 +599,8 @@ def test_backtest_loader_uses_native_delta_projection_without_python_row_reload(
         "high",
         "low",
         "volume",
+        "economics_effective_to_ts",
+        "execution_roll_exit",
         "slice_role",
         "atr_14",
         "ema_10",

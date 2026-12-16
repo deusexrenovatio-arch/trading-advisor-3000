@@ -11,6 +11,7 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     write_delta_table_rows,
 )
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
+    MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
     MOEX_HISTORICAL_CONTRACT_PARAMETER_REGIMES,
     moex_economics_store_contract,
 )
@@ -90,10 +91,6 @@ def test_economics_writer_skips_equal_rows_and_preserves_unchanged_lineage(tmp_p
 def test_economics_writer_retains_previous_native_rule_evidence_on_renewal(tmp_path, monkeypatch):
     from deltalake import DeltaTable
     from pyspark.sql import functions as F
-
-    from trading_advisor_3000.product_plane.data_plane.moex.economics import (
-        MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
-    )
 
     _configure_windows_spark_runtime(tmp_path, monkeypatch)
     spark = _create_spark_session("economics-native-renewal-writer", "local[2]")
@@ -201,9 +198,6 @@ def test_economics_scope_uses_accepted_intervals_and_survives_retry(tmp_path, mo
     from pyspark.sql import functions as F
 
     from trading_advisor_3000.product_plane.common.data_snapshots import capture_table
-    from trading_advisor_3000.product_plane.data_plane.moex.economics import (
-        MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
-    )
     from trading_advisor_3000.spark_jobs.moex_contract_economics_job import (
         _economics_downstream_scope,
     )
@@ -771,7 +765,7 @@ def test_margin_quality_is_unavailable_when_formula_is_missing_despite_calibrati
     try:
         frame = spark.createDataFrame(
             [
-                ("current", "BR", "2026-07-28", "mc", 1, 100.0, 50.0),
+                ("current", "BR", "2020-01-27", "mc", 1, 100.0, 50.0),
                 ("missing", "BR", "2020-01-27", "mc", 1, None, None),
                 ("zero", "BR", "2020-01-27", "mc", 2, None, 0.0),
                 ("valid", "BR", "2020-01-27", "mc", 1, None, 25.0),
@@ -780,10 +774,23 @@ def test_margin_quality_is_unavailable_when_formula_is_missing_despite_calibrati
             "contract_id string, assetcode string, economics_session_date string, "
             "clearing_type string, maturity_rank int, official_initial_margin double, "
             "margin_radius_adjusted double",
+        ).selectExpr(
+            "*",
+            "DATE '2020-01-28' AS effective_session_date",
+            "'canonical_session_calendar' AS effective_session_source",
+            "TIMESTAMP '2020-01-29 00:00:00' AS __session_end",
+            "TIMESTAMP '2020-01-28 00:00:00' AS effective_from_ts",
+            "CAST(NULL AS TIMESTAMP) AS effective_to_ts",
+            "TIMESTAMP '2020-01-27 19:00:00' AS __contract_available_ts",
+            "TIMESTAMP '2020-01-27 20:00:00' AS __formula_available_ts",
+            "DATE '2020-04-01' AS expiration_date",
+            "'USD' AS quote_currency",
+            "0.01D AS min_step",
+            "10D AS lot_volume",
         )
         rows = {r.contract_id: r for r in _with_latest_margin_calibration(frame).collect()}
         for key in ("missing", "zero"):
-            assert rows[key].margin_calibration_factor == 2.0
+            assert rows[key].margin_calibration_factor is None
             assert rows[key].margin_required_estimate is None
             assert rows[key].model_quality == "unavailable"
         assert rows["current"].model_quality == "official_initial_margin"
@@ -1122,7 +1129,7 @@ def test_contract_economics_spark_job_reconstructs_historical_br_stepprice(
     assert profile["validation_rows"] == 1
 
 
-def test_contract_economics_spark_job_calibrates_history_by_asset_and_maturity_rank(
+def test_contract_economics_spark_job_forbids_future_margin_even_for_matching_rank(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1196,20 +1203,16 @@ def test_contract_economics_spark_job_calibrates_history_by_asset_and_maturity_r
         if str(row["economics_session_date"]) == "2024-06-14"
     }
     assert report["status"] == "PASS"
-    assert report["margin_calibration_as_of_date"] == "2026-07-09"
-    assert report["calibrated_margin_rows"] == 3
+    assert report["margin_calibration_as_of_date"] is None
+    assert report["calibrated_margin_rows"] == 0
     assert report["nonzero_margin_buffer_rows"] == 0
-    assert historical[1]["margin_calibration_factor"] == pytest.approx(2.0)
-    assert historical[1]["margin_calibration_rank"] == 1
-    assert historical[1]["margin_calibration_source"] == "latest_official_asset_rank"
-    assert historical[1]["margin_required_estimate"] == pytest.approx(27_600.0)
-    assert historical[2]["margin_calibration_factor"] == pytest.approx(3.0)
-    assert historical[2]["margin_calibration_rank"] == 2
-    assert historical[2]["margin_required_estimate"] == pytest.approx(41_400.0)
-    assert historical[3]["margin_calibration_factor"] == pytest.approx(3.0)
-    assert historical[3]["margin_calibration_rank"] == 2
-    assert historical[3]["margin_calibration_source"] == "latest_official_nearest_rank"
-    assert historical[3]["margin_required_estimate"] == pytest.approx(41_400.0)
+    assert set(historical) == {1, 2, 3}
+    for row in historical.values():
+        assert row["model_quality"] == "unavailable"
+        assert row["margin_calibration_factor"] is None
+        assert row["margin_calibration_rank"] is None
+        assert row["margin_calibration_source"] is None
+        assert row["margin_required_estimate"] is None
     assert all(row["margin_buffer_pct"] == pytest.approx(0.0) for row in rows)
 
 
@@ -1708,7 +1711,7 @@ def test_contract_economics_spark_job_atomically_replaces_obsolete_model_history
     assert report["obsolete_model_rows_replaced"] == 1
     assert report["row_counts"]["canonical_contract_economics"] == 1
     assert len(rows) == 1
-    assert rows[0]["model_version"] == "moex_contract_economics_v6"
+    assert rows[0]["model_version"] == MOEX_CONTRACT_ECONOMICS_MODEL_VERSION
     assert rows[0]["clearing_type"] == "mc"
 
 
@@ -2126,14 +2129,26 @@ def test_research_execution_economics_join_uses_latest_asof_without_duplicates(
         "economics_session_date": "2026-06-12",
         "effective_session_date": "2026-06-12",
         "effective_from_ts": "2026-06-12T19:00:00Z",
+        "min_step": 0.05,
+        "fx_rate_to_rub": 72.1,
+        "last_settle_price": 95.0,
         "step_price_rub": 7.21,
         "margin_required_estimate": 18_795.0,
         "created_at": "2026-06-12T19:05:00Z",
     }
+    # The daily label starts before the regime change and ends after the
+    # session. A later update must not enter the execution at session close.
+    after_close = {
+        **newer_row,
+        "clearing_type": "tc",
+        "effective_from_ts": "2026-06-12T20:51:00Z",
+        "min_step": 0.10,
+        "created_at": "2026-06-12T20:51:00Z",
+    }
     write_delta_table_rows(
         table_path=economics_path,
         columns=_columns("canonical_contract_economics"),
-        rows=[base_row, newer_row],
+        rows=[base_row, newer_row, after_close],
     )
 
     spark = _create_spark_session("ta3000-research-economics-asof-test", "local[2]")
@@ -2142,7 +2157,10 @@ def test_research_execution_economics_join_uses_latest_asof_without_duplicates(
             """
             SELECT
               'BRN6@MOEX' AS contract_id,
-              CAST('2026-06-13 10:00:00' AS TIMESTAMP) AS ts
+              '1d' AS timeframe,
+              TIMESTAMP '2026-06-12 00:00:00' AS ts,
+              TIMESTAMP '2026-06-12 20:59:59' AS bar_end_ts,
+              TIMESTAMP '2026-06-12 20:50:00' AS session_close_ts
             """
         )
         rows = research_bar_views_job._with_execution_economics(  # type: ignore[attr-defined]
@@ -2156,6 +2174,9 @@ def test_research_execution_economics_join_uses_latest_asof_without_duplicates(
 
     assert len(rows) == 1
     assert rows[0]["contract_id"] == "BRN6@MOEX"
+    assert rows[0]["execution_min_step"] == pytest.approx(0.05)
+    assert rows[0]["execution_fx_rate_to_rub"] == pytest.approx(72.1)
+    assert rows[0]["execution_last_settle_price"] == pytest.approx(95.0)
     assert rows[0]["execution_step_price_rub"] == pytest.approx(7.21)
     assert rows[0]["execution_margin_required_estimate"] == pytest.approx(18_795.0)
 
@@ -2370,40 +2391,15 @@ def test_contract_economics_explicit_calibration_without_later_official_snapshot
     with pytest.raises(RuntimeError, match="INITIALMARGIN=1"):
         run_moex_contract_economics_spark_job(**kwargs)
     assert not output.exists()
-    report = run_moex_contract_economics_spark_job(
-        **kwargs,
-        allow_calibrated_latest_margin=True,
-        margin_calibration_as_of_date=date(2026, 8, 14),
-        report_path=tmp_path / "explicit-calibration.json",
-    )
-    assert report["status"] == "PASS"
-    assert report["allow_calibrated_latest_margin"] is True
-    assert report["requested_margin_calibration_as_of_date"] == "2026-08-14"
-    assert report["missing_required_input_counts"]["INITIALMARGIN"] == 1
-    rows = read_delta_table_rows(
-        table_path=output / "canonical_contract_economics.delta",
-        columns=[
-            "economics_session_date",
-            "official_initial_margin",
-            "margin_required_estimate",
-            "margin_calibration_as_of_date",
-            "model_quality",
-            "margin_buffer_pct",
-        ],
-        limit=10,
-    )
-    assert len(rows) == 2
-    by_date = {str(row["economics_session_date"]): row for row in rows}
-    assert by_date["2026-08-14"]["official_initial_margin"] == 200.0
-    assert by_date["2026-08-14"]["margin_required_estimate"] == 200.0
-    tail = by_date["2026-10-05"]
-    assert tail["official_initial_margin"] is None
-    assert tail["margin_required_estimate"] == pytest.approx(240.0)
-    assert str(tail["margin_calibration_as_of_date"]) == "2026-08-14"
-    assert tail["model_quality"] == "calibrated_asset_rank"
-    assert tail["margin_buffer_pct"] == 0.0
+    with pytest.raises(RuntimeError, match="CALIBRATED_INITIALMARGIN=1"):
+        run_moex_contract_economics_spark_job(
+            **kwargs,
+            allow_calibrated_latest_margin=True,
+            margin_calibration_as_of_date=date(2026, 8, 14),
+            report_path=tmp_path / "explicit-calibration.json",
+        )
+    assert not output.exists()
     assert raw_versions == {name: DeltaTable(str(path)).version() for name, path in paths.items()}
-    assert all((Path(path) / "_delta_log").is_dir() for path in report["output_paths"].values())
 
 
 def _bounded_regimes():
@@ -2540,7 +2536,14 @@ def test_parameter_dated_tc_gate_validates_official_source(
             _asset_risk_parameters_frame(spark, paths["limits"], paths["staticparams"]),
             additional_contract_parameter_regimes=(_bounded_regimes()[0],),
         ).cache()
-        assert frame.first()["__step_price_source"] == "moex_stepprice"
+        row = frame.first()
+        if clearing == "tc":
+            # A TC observation can validate the regime but cannot stand in for MC.
+            assert row["official_step_price"] == pytest.approx(0.1 * 71.9077 * (1 + error))
+            assert row["step_price_rub"] is None
+            assert row["__step_price_source"] == "unavailable"
+        else:
+            assert row["__step_price_source"] == "moex_stepprice"
         if passes:
             profiles = _fail_closed_on_step_price_rule_validation(
                 frame, additional_regimes=(_bounded_regimes()[0],)
@@ -2606,6 +2609,7 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
     import hashlib
     from dataclasses import asdict, replace
     from datetime import date
+    from decimal import ROUND_HALF_UP, Decimal
 
     from deltalake import DeltaTable
 
@@ -2647,6 +2651,19 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
                 "raw_payload_json": json.dumps({"CURRENCYID": rule.quote_currency}),
             }
             rows["contracts"].append(contract)
+            if day == "2026-10-05":
+                # Only a same-clearing donor is eligible. Its 100-point settlement
+                # vs 120 points on the sibling gives 200 * 120 / 100 = 240.
+                rows["contracts"].append(
+                    {
+                        **contract,
+                        "moex_secid": rule.assetcode + "X6",
+                        "last_settle_price": 100.0,
+                        "official_initial_margin": 200.0,
+                        "last_trade_date": "2026-11-17",
+                        "source_document_hash": f"donor-{day}-{rule.assetcode}",
+                    }
+                )
             for name in ("limits", "staticparams"):
                 rows[name].append(
                     {
@@ -2657,7 +2674,7 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
                         "source_document_hash": f"{name}-{day}-{rule.assetcode}",
                     }
                 )
-        for clearing, rate in (("tc", 70.0), ("mc", 60.0)):
+        for clearing, rate in (("tc", 70.0), ("mc", 83.7995)):
             rows["fx"].append(
                 {
                     **source_templates["fx"],
@@ -2725,15 +2742,33 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
             prepared_table_id=original["contracts"][0],
         ),
     )
+    calendar = tmp_path / "calendar.delta"
+    write_delta_table_rows(
+        table_path=calendar,
+        columns=historical_data_delta_schema_manifest()["canonical_session_calendar"]["columns"],
+        rows=[
+            {
+                "instrument_id": "FUT_" + rule.assetcode,
+                "timeframe": "1d",
+                "session_date": session,
+                "session_open_ts": session + "T03:45:00Z",
+                "session_close_ts": session + "T20:50:00Z",
+                "session_class": "regular",
+            }
+            for rule in rules
+            for session in ("2026-07-30", "2026-08-17", "2026-10-06", "2026-10-07")
+        ],
+    )
     output = tmp_path / "canonical"
     report = run_moex_contract_economics_spark_job(
+        canonical_session_calendar_path=calendar,
         raw_contract_specs_path=paths["contracts"],
         raw_fx_rates_path=paths["fx"],
         raw_rms_limits_path=paths["limits"],
         raw_rms_staticparams_path=paths["staticparams"],
         output_dir=output,
         allow_calibrated_latest_margin=True,
-        margin_calibration_as_of_date=date(2026, 8, 14),
+        margin_calibration_as_of_date=date(2026, 10, 5),
         additional_contract_parameter_regimes=rules,
         contract_parameter_evidence=admission.MoexContractParameterEvidence(
             "bounded-tail-20261005-v1", rules_path, dated_path
@@ -2748,8 +2783,8 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
         p["validation_method"] == "dated_official_tc" for p in report["step_price_rule_profiles"]
     )
     table = output / "canonical_contract_economics.delta"
-    canonical = read_delta_table_rows(table, limit=40)
-    assert len(canonical) == 39
+    canonical = read_delta_table_rows(table, limit=60)
+    assert len(canonical) == 52
     assert set(DeltaTable(str(table)).schema().to_pyarrow().names) == set(
         _columns("canonical_contract_economics")
     )
@@ -2758,15 +2793,35 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
             json.loads(row["source_flags_json"])["step_price_rule_validation_method"]
             == "dated_official_tc"
         )
-        expected_margin = 200.0
-        if str(row["economics_session_date"]) == "2026-10-05":
-            expected_margin = 200.0 * (120.0 / 100.0)
-            if row["quote_currency"] == "USD":
-                expected_margin *= 60.0 / 70.0
-        assert row["margin_required_estimate"] == pytest.approx(expected_margin)
-        if str(row["economics_session_date"]) == "2026-10-05":
-            assert row["official_initial_margin"] is None
-            assert str(row["margin_calibration_as_of_date"]) == "2026-08-14"
+        if row["official_initial_margin"] is None:
+            assert row["contract_id"].endswith("Z6")
+            assert str(row["margin_calibration_as_of_date"]) == "2026-10-05"
+            assert row["model_quality"] == "calibrated_nearest_rank"
+            assert row["effective_to_ts"] == "2026-10-07T03:45:00Z"
+            assert row["margin_required_estimate"] == pytest.approx(240.0)
+        else:
+            assert row["margin_required_estimate"] == 200.0
+            assert row["margin_calibration_as_of_date"] is None
+        if row["quote_currency"] == "USD":
+            assert row["fx_rate_to_rub"] == 83.7995
+            tick = next(r.tick_value_quote for r in rules if r.assetcode == row["assetcode"])
+            assert row["tick_value_currency"] == tick
+            assert row["step_price_rub"] == float(
+                (Decimal(str(tick)) * Decimal("83.7995")).quantize(
+                    Decimal("0.00001"), rounding=ROUND_HALF_UP
+                )
+            )
+            if row["assetcode"] == "NASD":
+                assert row["step_price_rub"] == 0.83800
+            if row["official_step_price"] is not None:
+                assert row["official_step_price"] == pytest.approx(
+                    row["tick_value_currency"] * 70.0
+                )
+                assert (
+                    json.loads(row["source_flags_json"])["step_price_source"]
+                    == "contract_parameter_regime"
+                )
+    assert sum(row["model_quality"] == "calibrated_nearest_rank" for row in canonical) == len(rules)
     assert original == {
         name: (DeltaTable(str(path)).metadata().id, DeltaTable(str(path)).version())
         for name, path in paths.items()

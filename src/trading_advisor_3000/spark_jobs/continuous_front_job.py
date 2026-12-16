@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
+from trading_advisor_3000.product_plane.common.data_snapshots import read_spark_delta
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     count_delta_table_rows,
     delta_table_columns,
@@ -27,6 +28,7 @@ from trading_advisor_3000.product_plane.runtime.stage_timings import (
 )
 
 from .canonical_bars_job import DEFAULT_SPARK_MASTER, _create_spark_session
+from .research_bar_views_job import _with_execution_economics
 
 
 @dataclass(frozen=True)
@@ -380,21 +382,17 @@ def _load_filtered_bars(
 ):
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
-    bars = (
-        spark.read.format("delta")
-        .load(str(canonical_bars_path))
-        .select(
-            "contract_id",
-            "instrument_id",
-            "timeframe",
-            "ts",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "open_interest",
-        )
+    bars = read_spark_delta(spark, canonical_bars_path).select(
+        "contract_id",
+        "instrument_id",
+        "timeframe",
+        "ts",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "open_interest",
     )
     if instrument_ids:
         bars = bars.where(F.col("instrument_id").isin(list(instrument_ids)))
@@ -678,6 +676,12 @@ def calendar_active_intervals(schedule):
                     if index == len(components) - 1
                     else switches[index],
                     "planned_roll_ordinal": index,
+                    # Last planned open session, independent of observed successor bars.
+                    "planned_roll_exit_date": max(
+                        (day for day in opens if day < switches[index]), default=None
+                    )
+                    if index < len(switches)
+                    else None,
                 }
             )
     return result
@@ -705,6 +709,8 @@ def calendar_selected_frame(frame, schedule, *, group_column, component_column, 
         )
         + ","
         + str(row["planned_roll_ordinal"])
+        + ","
+        + (quoted(row["planned_roll_exit_date"]) if row["planned_roll_exit_date"] else "NULL")
         + ")"
         for row in intervals
     )
@@ -712,7 +718,7 @@ def calendar_selected_frame(frame, schedule, *, group_column, component_column, 
         "SELECT * FROM VALUES "
         + values
         + " AS t(_calendar_group,_calendar_component,_calendar_from,_calendar_to,"
-        "planned_roll_ordinal)"
+        "planned_roll_ordinal,planned_roll_exit_date)"
     )
     bars = frame.withColumn("_calendar_source_date", source_date)
     covered = F.lit(False)
@@ -736,7 +742,11 @@ def calendar_selected_frame(frame, schedule, *, group_column, component_column, 
             & (F.col("bar._calendar_source_date") < F.col("schedule._calendar_to")),
             "inner",
         )
-        .select("bar.*", F.col("schedule.planned_roll_ordinal").cast("long"))
+        .select(
+            "bar.*",
+            F.col("schedule.planned_roll_ordinal").cast("long"),
+            F.col("schedule.planned_roll_exit_date").cast("date"),
+        )
         .drop("_calendar_source_date")
     )
 
@@ -784,6 +794,7 @@ def _calendar_expiry_active_timeline(
             F.col("planned_roll_ordinal").alias("candidate_maturity_rank"),
             F.col("contract_id").alias("active_contract_id"),
             F.col("planned_roll_ordinal").alias("active_maturity_rank"),
+            "planned_roll_exit_date",
             "decision_ts",
             "old_reference_ts",
         )
@@ -914,6 +925,7 @@ def _active_timeline(
             "candidate_contract_id",
             "candidate_maturity_rank",
             "active_contract_id",
+            F.lit(None).cast("date").alias("planned_roll_exit_date"),
             "active_maturity_rank",
             "decision_ts",
             "old_reference_ts",
@@ -1056,6 +1068,8 @@ def _build_spark_native_tables(
     spark: object,
     canonical_bars_path: Path,
     canonical_contract_economics_path: Path | None = None,
+    canonical_bar_provenance_path: Path | None = None,
+    canonical_session_calendar_path: Path | None = None,
     dataset_version: str,
     policy: ContinuousFrontPolicy,
     run_id: str,
@@ -1137,6 +1151,7 @@ def _build_spark_native_tables(
         F.col("tl.candidate_contract_id").alias("candidate_contract_id"),
         F.col("tl.candidate_maturity_rank").alias("candidate_maturity_rank"),
         F.col("tl.active_maturity_rank").alias("active_maturity_rank"),
+        F.col("tl.planned_roll_exit_date"),
         F.col("tl.decision_ts").alias("decision_ts"),
         F.col("tl.old_reference_ts").alias("old_reference_ts"),
         F.coalesce(F.col("tl.active_contract_id"), F.col("kb.contract_id")).alias(
@@ -1321,73 +1336,37 @@ def _build_spark_native_tables(
         )
     )
     if canonical_contract_economics_path is not None:
-        econ = (
-            spark.read.format("delta")
-            .load(str(canonical_contract_economics_path))
-            .select(
-                F.col("contract_id").alias("econ_contract_id"),
-                F.regexp_replace(F.col("contract_id").cast("string"), "@MOEX$", "").alias(
-                    "econ_contract_join_key"
-                ),
-                F.col("effective_from_ts").alias("econ_effective_from_ts"),
-                F.col("effective_to_ts").alias("econ_effective_to_ts"),
-                F.col("step_price_rub").alias("execution_step_price_rub"),
-                F.col("lot_volume").alias("execution_lot_volume"),
-                F.col("tick_value_currency").alias("execution_tick_value_currency"),
-                F.col("margin_required_estimate").alias("execution_margin_required_estimate"),
-                F.col("margin_buffer_pct").alias("execution_margin_buffer_pct"),
-                F.col("effective_from_ts").alias("economics_effective_from_ts"),
-                F.col("model_version").alias("economics_model_version"),
-            )
+        if canonical_bar_provenance_path is None or canonical_session_calendar_path is None:
+            raise RuntimeError("execution economics require bar provenance and session calendar")
+        provenance = read_spark_delta(spark, canonical_bar_provenance_path).select(
+            F.col("contract_id").alias("active_contract_id"),
+            "instrument_id",
+            "timeframe",
+            "ts",
+            "bar_end_ts",
         )
-        bars_with_execution = (
-            bars_with_offsets.alias("bar")
-            .join(
-                econ.alias("econ"),
-                (
-                    F.regexp_replace(F.col("bar.active_contract_id").cast("string"), "@MOEX$", "")
-                    == F.col("econ.econ_contract_join_key")
-                )
-                & (F.col("bar.ts") >= F.col("econ.econ_effective_from_ts"))
-                & (
-                    F.col("econ.econ_effective_to_ts").isNull()
-                    | (F.col("bar.ts") < F.col("econ.econ_effective_to_ts"))
-                ),
-                "left",
-            )
-            .withColumn(
-                "__economics_asof_rank",
-                F.row_number().over(
-                    Window.partitionBy(
-                        F.col("bar.instrument_id"),
-                        F.col("bar.timeframe"),
-                        F.col("bar.ts"),
-                        F.col("bar.active_contract_id"),
-                    ).orderBy(F.col("econ.econ_effective_from_ts").desc_nulls_last())
-                ),
-            )
-            .where(F.col("__economics_asof_rank") == F.lit(1))
-            .select(
-                F.col("bar.*"),
-                F.col("econ.execution_step_price_rub"),
-                F.col("econ.execution_lot_volume"),
-                F.col("econ.execution_tick_value_currency"),
-                F.col("econ.execution_margin_required_estimate"),
-                F.col("econ.execution_margin_buffer_pct"),
-                F.col("econ.economics_effective_from_ts"),
-                F.col("econ.economics_model_version"),
-            )
+        calendar = read_spark_delta(spark, canonical_session_calendar_path).select(
+            "instrument_id", "timeframe", "session_date", "session_close_ts"
         )
-    else:
-        bars_with_execution = (
-            bars_with_offsets.withColumn("execution_step_price_rub", F.lit(None).cast("double"))
-            .withColumn("execution_lot_volume", F.lit(None).cast("double"))
-            .withColumn("execution_tick_value_currency", F.lit(None).cast("double"))
-            .withColumn("execution_margin_required_estimate", F.lit(None).cast("double"))
-            .withColumn("execution_margin_buffer_pct", F.lit(None).cast("double"))
-            .withColumn("economics_effective_from_ts", F.lit(None).cast("timestamp"))
-            .withColumn("economics_model_version", F.lit(None).cast("string"))
+        if scoped_instrument_ids:
+            provenance = provenance.where(F.col("instrument_id").isin(*scoped_instrument_ids))
+            calendar = calendar.where(F.col("instrument_id").isin(*scoped_instrument_ids))
+        if scoped_timeframes:
+            provenance = provenance.where(F.col("timeframe").isin(*scoped_timeframes))
+            calendar = calendar.where(F.col("timeframe").isin(*scoped_timeframes))
+        bars_with_offsets = (
+            bars_with_offsets.join(
+                provenance, ["active_contract_id", "instrument_id", "timeframe", "ts"], "left"
+            )
+            .withColumn("session_date", _session_date(policy))
+            .join(F.broadcast(calendar), ["instrument_id", "timeframe", "session_date"], "left")
         )
+    bars_with_execution = _with_execution_economics(
+        spark=spark,
+        dataframe=bars_with_offsets,
+        canonical_contract_economics_path=canonical_contract_economics_path,
+        contract_column="active_contract_id",
+    )
     continuous_bars = bars_with_execution.select(
         F.lit(dataset_version).alias("dataset_version"),
         F.lit(policy.roll_policy_version).alias("roll_policy_version"),
@@ -1424,12 +1403,17 @@ def _build_spark_native_tables(
         .otherwise(F.coalesce(F.col("decision_ts"), F.col("ts")))
         .alias("causality_watermark_ts"),
         F.col("series_input_row_count").cast("long").alias("input_row_count"),
+        "planned_roll_exit_date",
+        "execution_min_step",
+        "execution_fx_rate_to_rub",
+        "execution_last_settle_price",
         "execution_step_price_rub",
         "execution_lot_volume",
         "execution_tick_value_currency",
         "execution_margin_required_estimate",
         "execution_margin_buffer_pct",
         "economics_effective_from_ts",
+        "economics_effective_to_ts",
         "economics_model_version",
         F.lit(created_at).alias("created_at"),
     )
@@ -1565,6 +1549,7 @@ def _qc_rows_from_spark(qc_dataframe) -> list[dict[str, object]]:
     output="output_dir",
     sources=(
         "canonical_bars_path",
+        "canonical_bar_provenance_path",
         "canonical_session_calendar_path",
         "canonical_roll_map_path",
         "canonical_contract_economics_path",
@@ -1587,6 +1572,7 @@ def run_continuous_front_spark_job(
     end_ts: str | None = None,
     refresh_windows: Sequence[Mapping[str, object] | ContinuousFrontRefreshWindow] | None = None,
     canonical_contract_economics_path: Path | None = None,
+    canonical_bar_provenance_path: Path | None = None,
     execution_economics_required: bool = False,
     calendar_roll_schedule=None,
     spark_master: str = DEFAULT_SPARK_MASTER,
@@ -1612,6 +1598,10 @@ def run_continuous_front_spark_job(
         raise RuntimeError(
             "canonical_contract_economics_path is required when execution_economics_required=True"
         )
+    if canonical_contract_economics_path is not None and (
+        canonical_bar_provenance_path is None or not has_delta_log(canonical_bar_provenance_path)
+    ):
+        raise RuntimeError("canonical_bar_provenance_path is required for execution economics")
     if resolved_policy.roll_policy_mode == "calendar_expiry_v1":
         validate_calendar_sources(
             output_dir,
@@ -1643,18 +1633,16 @@ def run_continuous_front_spark_job(
         record_stage_timing(stage_timings, "validate_inputs", stage_started)
 
         stage_started = stage_timer()
-        spark.read.format("delta").load(str(canonical_session_calendar_path)).select(
-            "instrument_id"
-        ).count()
-        spark.read.format("delta").load(str(canonical_roll_map_path)).select(
-            "instrument_id"
-        ).count()
+        read_spark_delta(spark, canonical_session_calendar_path).select("instrument_id").count()
+        read_spark_delta(spark, canonical_roll_map_path).select("instrument_id").count()
         record_stage_timing(stage_timings, "source_sidecar_counts", stage_started)
 
         stage_started = stage_timer()
         tables = _build_spark_native_tables(
             spark=spark,
             canonical_bars_path=canonical_bars_path,
+            canonical_bar_provenance_path=canonical_bar_provenance_path,
+            canonical_session_calendar_path=canonical_session_calendar_path,
             canonical_contract_economics_path=canonical_contract_economics_path,
             dataset_version=dataset_version,
             policy=resolved_policy,

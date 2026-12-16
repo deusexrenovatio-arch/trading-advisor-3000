@@ -59,12 +59,17 @@ def continuous_front_store_contract() -> dict[str, dict[str, object]]:
                 "cumulative_additive_offset": "double",
                 "ratio_factor": "double",
                 "price_space": "string",
+                "planned_roll_exit_date": "date",
+                "execution_min_step": "double",
+                "execution_fx_rate_to_rub": "double",
+                "execution_last_settle_price": "double",
                 "execution_step_price_rub": "double",
                 "execution_lot_volume": "double",
                 "execution_tick_value_currency": "double",
                 "execution_margin_required_estimate": "double",
                 "execution_margin_buffer_pct": "double",
                 "economics_effective_from_ts": "timestamp",
+                "economics_effective_to_ts": "timestamp",
                 "economics_model_version": "string",
                 "causality_watermark_ts": "timestamp",
                 "input_row_count": "bigint",
@@ -195,6 +200,11 @@ class ContinuousFrontResearchBar:
     execution_margin_buffer_pct: float | None = None
     economics_effective_from_ts: str | None = None
     economics_model_version: str | None = None
+    planned_roll_exit_date: str | None = None
+    execution_min_step: float | None = None
+    execution_fx_rate_to_rub: float | None = None
+    execution_last_settle_price: float | None = None
+    economics_effective_to_ts: str | None = None
 
 
 def _session_date(ts: str) -> str:
@@ -317,6 +327,21 @@ def load_continuous_front_as_research_context(
                 if row.get("ratio_factor") is None
                 else float(row["ratio_factor"]),
                 price_space=str(row.get("price_space") or "continuous_adjusted"),
+                planned_roll_exit_date=None
+                if row.get("planned_roll_exit_date") is None
+                else str(row["planned_roll_exit_date"]),
+                execution_min_step=None
+                if row.get("execution_min_step") is None
+                else float(row["execution_min_step"]),
+                execution_fx_rate_to_rub=None
+                if row.get("execution_fx_rate_to_rub") is None
+                else float(row["execution_fx_rate_to_rub"]),
+                execution_last_settle_price=None
+                if row.get("execution_last_settle_price") is None
+                else float(row["execution_last_settle_price"]),
+                economics_effective_to_ts=None
+                if row.get("economics_effective_to_ts") is None
+                else str(row["economics_effective_to_ts"]),
                 execution_step_price_rub=None
                 if row.get("execution_step_price_rub") is None
                 else float(row["execution_step_price_rub"]),

@@ -278,6 +278,9 @@ def test_continuous_front_bars_contract_carries_active_contract_economics() -> N
 
     columns = continuous_front_store_contract()["continuous_front_bars"]["columns"]
 
+    assert columns["execution_min_step"] == "double"
+    assert columns["execution_fx_rate_to_rub"] == "double"
+    assert columns["execution_last_settle_price"] == "double"
     assert columns["execution_step_price_rub"] == "double"
     assert columns["execution_lot_volume"] == "double"
     assert columns["execution_tick_value_currency"] == "double"
@@ -395,6 +398,20 @@ def test_continuous_front_spark_job_requires_execution_economics_when_flag_is_se
         )
 
 
+def test_continuous_front_economics_requires_pinned_bar_clock(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="canonical_bar_provenance_path"):
+        job.run_continuous_front_spark_job(
+            operation="rebuild",
+            canonical_bars_path=tmp_path / "canonical_bars.delta",
+            canonical_session_calendar_path=tmp_path / "canonical_session_calendar.delta",
+            canonical_roll_map_path=tmp_path / "canonical_roll_map.delta",
+            canonical_contract_economics_path=tmp_path / "canonical_contract_economics.delta",
+            output_dir=tmp_path / "out",
+            dataset_version="missing-clock",
+            execution_economics_required=True,
+        )
+
+
 def test_continuous_front_spark_job_rejects_calendar_expiry_policy_variant(
     tmp_path: Path,
 ) -> None:
@@ -411,6 +428,88 @@ def test_continuous_front_spark_job_rejects_calendar_expiry_policy_variant(
             policy=ContinuousFrontPolicy(calendar_roll_offset_trading_days=3),
             spark_session_factory=lambda _app_name, _master: _FakeSpark(),
         )
+
+
+def test_current_money_requires_unique_main_clearing_intervals(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("pyspark.sql")
+    from py4j.protocol import Py4JJavaError
+
+    from trading_advisor_3000.product_plane.data_plane.moex.economics import (
+        MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+    )
+    from trading_advisor_3000.spark_jobs import research_bar_views_job as views
+
+    monkeypatch.setenv("TA3000_SPARK_RUNTIME_ROOT", (tmp_path / "spark-runtime").as_posix())
+    economics_path = tmp_path / "economics.delta"
+    base = {
+        **_contract_economics_row(
+            contract_id="BRK2", step_price_rub=9.5, margin_required_estimate=1000.0
+        ),
+        "model_version": MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+        "clearing_type": "mc",
+    }
+    write_delta_table_rows(
+        table_path=economics_path,
+        columns=dict(moex_economics_store_contract()["canonical_contract_economics"]["columns"]),
+        rows=[
+            base,
+            {**base, "economics_session_date": "2022-03-21", "min_step": 0.05},
+            {**base, "contract_id": "BRM2", "clearing_type": "tc"},
+        ],
+    )
+    spark = job._create_spark_session("money-admission", "local[2]")
+    try:
+
+        def resolve(symbol):
+            return views._with_execution_economics(
+                spark=spark,
+                dataframe=spark.sql(f"""
+                    SELECT '{symbol}' AS contract_id, '15m' AS timeframe,
+                           TIMESTAMP '2022-03-22 10:14:59' AS bar_end_ts
+                """),
+                canonical_contract_economics_path=economics_path,
+                contract_column="contract_id",
+            ).collect()
+
+        assert resolve("BRM2")[0]["execution_min_step"] is None
+        with pytest.raises(Py4JJavaError, match="ambiguous execution economics"):
+            resolve("BRK2")
+    finally:
+        spark.stop()
+
+
+def test_scheduled_exit_only_marks_the_planned_last_bar(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("pyspark.sql")
+    from trading_advisor_3000.spark_jobs import research_bar_views_job as views
+
+    monkeypatch.setenv("TA3000_SPARK_RUNTIME_ROOT", (tmp_path / "spark-runtime").as_posix())
+    spark = job._create_spark_session("scheduled-roll-exit-test", "local[2]")
+    try:
+        # The switch is 24 Sep. No successor bars enter the decision.
+        intervals = job.calendar_active_intervals(_synthetic_br_calendar())
+        assert intervals[0]["planned_roll_exit_date"] == "2025-09-23"
+        assert intervals[-1]["planned_roll_exit_date"] is None
+        bars = spark.sql("""
+            SELECT id, timeframe, source_interval,
+                DATE '2025-09-23' AS planned_roll_exit_date, CAST(day AS DATE) AS session_date,
+                CAST(concat(day, ' ', end_time) AS TIMESTAMP) AS bar_end_ts,
+                CAST(concat(day, ' 20:50:00') AS TIMESTAMP) AS session_close_ts
+            FROM VALUES
+                (1, '15m', 1, '2025-09-23', '20:49:59'),
+                (2, '15m', 1, '2025-09-22', '20:49:59'),
+                (3, '15m', 1, '2025-09-23', '20:44:59'),
+                (4, '1h', 60, '2025-09-23', '19:59:59'),
+                (5, '4h', 60, '2025-09-23', '19:59:59'),
+                (6, '4h', 60, '2025-09-23', '15:59:59'),
+                (7, '1d', 1440, '2025-09-23', '20:59:59'),
+                (8, '1d', 1440, '2025-09-23', '17:59:59'),
+                (9, '4h', 1, '2025-09-23', '19:59:59')
+            AS t(id, timeframe, source_interval, day, end_time)
+        """)
+        exits = bars.where(views._scheduled_roll_exit(bars)).select("id").collect()
+        assert {r.id for r in exits} == {1, 4, 5, 7}
+    finally:
+        spark.stop()
 
 
 def test_spark_native_adjustment_uses_backward_current_anchor(
@@ -461,6 +560,19 @@ def test_spark_native_adjustment_uses_backward_current_anchor(
             """
         )
         monkeypatch.setattr(job, "_load_filtered_bars", lambda **_kwargs: bars)
+        provenance_path = tmp_path / "canonical_bar_provenance.delta"
+        calendar_path = tmp_path / "canonical_session_calendar.delta"
+        bars.selectExpr(
+            "contract_id",
+            "instrument_id",
+            "timeframe",
+            "ts",
+            "ts + INTERVAL 899 SECONDS AS bar_end_ts",
+        ).write.format("delta").save(str(provenance_path))
+        spark.sql("""
+            SELECT 'BR' AS instrument_id, '15m' AS timeframe, DATE '2022-03-21' AS session_date,
+            TIMESTAMP '2022-03-21 20:50:00' AS session_close_ts
+        """).write.format("delta").save(str(calendar_path))
         economics_path = tmp_path / "canonical_contract_economics.delta"
         write_delta_table_rows(
             table_path=economics_path,
@@ -473,17 +585,24 @@ def test_spark_native_adjustment_uses_backward_current_anchor(
                     step_price_rub=9.5,
                     margin_required_estimate=21_000.0,
                 ),
-                _contract_economics_row(
-                    contract_id="BRM2",
-                    step_price_rub=10.25,
-                    margin_required_estimate=23_500.0,
-                ),
+                {
+                    **_contract_economics_row(
+                        contract_id="BRM2",
+                        step_price_rub=10.25,
+                        margin_required_estimate=23_500.0,
+                    ),
+                    "min_step": 0.05,
+                    "fx_rate_to_rub": 102.5,
+                    "last_settle_price": 109.0,
+                },
             ],
         )
 
         tables = job._build_spark_native_tables(  # type: ignore[attr-defined]
             spark=spark,
             canonical_bars_path=tmp_path / "canonical_bars.delta",
+            canonical_bar_provenance_path=provenance_path,
+            canonical_session_calendar_path=calendar_path,
             canonical_contract_economics_path=economics_path,
             dataset_version="spark-current-anchor-v1",
             policy=ContinuousFrontPolicy(
@@ -524,6 +643,9 @@ def test_spark_native_adjustment_uses_backward_current_anchor(
             [100.0, 101.0, 112.0, 113.0]
         )
         assert [row["native_close"] for row in front] == pytest.approx([100.0, 101.0, 112.0, 113.0])
+        assert [row["execution_min_step"] for row in front] == [0.01, 0.01, 0.05, 0.05]
+        assert [row["execution_fx_rate_to_rub"] for row in front] == [95, 95, 102.5, 102.5]
+        assert [row["execution_last_settle_price"] for row in front] == [100, 100, 109, 109]
         assert [row["execution_step_price_rub"] for row in front] == pytest.approx(
             [9.5, 9.5, 10.25, 10.25]
         )
@@ -558,6 +680,8 @@ def test_spark_native_adjustment_uses_backward_current_anchor(
         scoped = job._build_spark_native_tables(
             spark=spark,
             canonical_bars_path=tmp_path / "canonical_bars.delta",
+            canonical_bar_provenance_path=provenance_path,
+            canonical_session_calendar_path=calendar_path,
             canonical_contract_economics_path=economics_path,
             dataset_version="spark-current-anchor-v1",
             policy=ContinuousFrontPolicy(

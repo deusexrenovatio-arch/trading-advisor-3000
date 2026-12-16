@@ -2518,6 +2518,7 @@ def continuous_front_bars(context) -> dict[str, object]:
         report = run_continuous_front_spark_job(
             dataset_version=dataset_version,
             canonical_bars_path=_canonical_table_path(config, "canonical_bars"),
+            canonical_bar_provenance_path=_canonical_table_path(config, "canonical_bar_provenance"),
             canonical_session_calendar_path=_canonical_table_path(
                 config, "canonical_session_calendar"
             ),

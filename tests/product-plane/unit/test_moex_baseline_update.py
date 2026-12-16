@@ -13,6 +13,8 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
 )
 from trading_advisor_3000.product_plane.data_plane.moex import baseline_update as baseline_module
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
+    MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+    MOEX_MARGIN_BUFFER_POLICY_VERSION,
     moex_economics_store_contract,
 )
 from trading_advisor_3000.product_plane.data_plane.moex.foundation import (
@@ -99,14 +101,22 @@ def _contract_economics_row(
         "tick_value_currency": 1.0,
         "step_price_rub": 1.0,
         "official_step_price": 1.0,
-        "official_initial_margin": 0.0,
+        "official_initial_margin": 1_000.0,
+        "expiration_date": "2026-07-17",
+        "source_flags_json": json.dumps(
+            dict.fromkeys(
+                ("contract_available_ts", "fx_available_ts", "risk_available_from_ts"),
+                economics_session_date + "T18:00:00Z",
+            )
+            | {"effective_session_source": "canonical_session_calendar"}
+        ),
         "last_settle_price": 100.0,
         "mr1": 0.1,
         "radius_pct": 15.0,
         "margin_required_estimate": 1_000.0,
-        "model_quality": "calibrated_asset_rank",
-        "model_version": "test-model",
-        "buffer_policy_version": "test-buffer-policy",
+        "model_quality": "official_initial_margin",
+        "model_version": MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+        "buffer_policy_version": MOEX_MARGIN_BUFFER_POLICY_VERSION,
         "created_at": "2026-07-10T23:10:24Z",
     }
 
@@ -3282,6 +3292,49 @@ def test_economics_fallback_rejects_advanced_renewal_input(tmp_path, advanced):
             source_error=error,
         )
     assert not (tmp_path / "evidence" / "contract-economics-report.json").exists()
+
+
+@pytest.mark.parametrize(
+    "model,calibrated_as_of,target,accepted",
+    [
+        ("moex_contract_economics_v6", None, "2026-07-11", False),
+        (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, "2026-08-14", "2026-07-11", False),
+        (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, "2026-07-10", "2026-07-12", False),
+        (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, "2026-07-10", "2026-07-11", True),
+    ],
+)
+def test_reuse_rejects_old_models_and_out_of_session_calibration(
+    tmp_path, model, calibrated_as_of, target, accepted
+):
+    from trading_advisor_3000.product_plane.data_plane.moex.economics_reuse import (
+        _published_contract_economics_coverage,
+    )
+
+    row = _contract_economics_row("BRM6")
+    row["model_version"] = model
+    if calibrated_as_of:
+        row.update(
+            official_initial_margin=None,
+            model_quality="calibrated_asset_rank",
+            margin_calibration_factor=2.0,
+            margin_calibration_as_of_date=calibrated_as_of,
+            margin_calibration_source="latest_official_asset_rank",
+            maturity_rank=1,
+            margin_calibration_rank=1,
+            margin_radius_adjusted=500.0,
+        )
+    _write_contract_economics_table(
+        tmp_path / "canonical_contract_economics.delta", contract_ids=(), additional_rows=(row,)
+    )
+    coverage = _published_contract_economics_coverage(
+        canonical_economics_root=tmp_path,
+        source_error=baseline_module.EconomicsSourceUnavailable(
+            target_session_date=target,
+            required_contract_ids=("BRM6",),
+            missing_sources=("rms_limits",),
+        ),
+    )
+    assert (coverage["status"] == "PASS") is accepted
 
 
 @pytest.mark.parametrize("problem", ["stale", "ambiguous"])
