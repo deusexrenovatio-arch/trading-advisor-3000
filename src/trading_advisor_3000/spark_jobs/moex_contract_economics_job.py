@@ -61,7 +61,8 @@ _ECONOMICS_FLAGS_SCHEMA = (
     "step_price_rule_id STRING, step_price_rule_validation_method STRING, "
     "step_price_rule_source_document_id STRING, step_price_rule_min_step DOUBLE, "
     "step_price_rule_lot_volume DOUBLE, step_price_rule_tick_value_quote DOUBLE, "
-    "effective_session_source STRING, contract_available_ts STRING, fx_available_ts STRING"
+    "effective_session_source STRING, contract_available_ts STRING, fx_available_ts STRING, "
+    "fx_capture_ts STRING"
 )
 _NATIVE_RULE_ID = r"\A([A-Za-z0-9._]+)-native-history-([0-9]{4}-[0-9]{2}-[0-9]{2})\z"
 
@@ -646,6 +647,7 @@ def _contract_parameter_regimes_frame(
 
 
 def _fx_rates_frame(spark: object, table_path: Path):
+    from pyspark.sql import Window
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
     raw = read_spark_delta(spark, str(table_path))
@@ -662,23 +664,21 @@ def _fx_rates_frame(spark: object, table_path: Path):
         )
         .withColumn(
             "clearing_type",
-            F.lower(F.coalesce(_column_or_json(raw, "clearing_type", "clearing"), F.lit("mc"))),
+            F.lower(_column_or_json(raw, "clearing_type", "clearing")),
         )
         .withColumn("rate_to_rub", _column_or_json(raw, "rate", "RATE").cast("double"))
         .withColumn(
             "__fx_available_ts",
-            F.coalesce(
-                F.to_utc_timestamp(
-                    F.to_timestamp(
-                        F.concat(
-                            F.col("rate_date").cast("string"),
-                            F.lit(" "),
-                            _column_or_json(raw, "trade_time", "tradetime", "TRADETIME"),
-                        )
+            F.to_utc_timestamp(
+                F.try_to_timestamp(
+                    F.concat(
+                        F.col("rate_date").cast("string"),
+                        F.lit(" "),
+                        _column_or_json(raw, "trade_time", "tradetime", "TRADETIME"),
                     ),
-                    "Europe/Moscow",
+                    F.lit("yyyy-MM-dd HH:mm:ss"),
                 ),
-                _optional_column(raw, "fetched_at_utc", "timestamp"),
+                "Europe/Moscow",
             ),
         )
         .withColumn("base_currency", F.split(F.col("fx_pair"), "/").getItem(0))
@@ -694,10 +694,28 @@ def _fx_rates_frame(spark: object, table_path: Path):
         )
         .where(F.col("fx_pair").rlike("^[A-Z]{3}/RUB$") & (F.col("fx_pair") != "RUB/RUB"))
     )
-    parsed = _latest_snapshot_by_key(
-        parsed_source,
-        key_columns=("rate_date", "fx_pair", "clearing_type"),
+    # ISS tradetime dates a fixing, not later revisions of that fixing.
+    # Only the first retained observation can represent that historical event.
+    keys = ("rate_date", "fx_pair", "clearing_type")
+    fixing = Window.partitionBy(*keys)
+    first = (
+        parsed_source.where(F.col("clearing_type").isin("mc", "tc"))
+        .withColumn(
+            "__capture_order",
+            F.dense_rank().over(fixing.orderBy(F.col("fetched_at_utc").asc_nulls_first())),
+        )
+        .where(F.col("__capture_order") == 1)
+        .withColumn(
+            "__observations",
+            F.collect_set(F.struct("rate_to_rub", "__fx_available_ts")).over(fixing),
+        )
+        .where(
+            (F.size("__observations") == 1)
+            & (F.col("__fx_available_ts") <= F.col("fetched_at_utc"))
+        )
+        .drop("__capture_order", "__observations")
     )
+    parsed = _latest_snapshot_by_key(first, key_columns=keys)
     rub_rates = (
         parsed.select("rate_date", "clearing_type")
         .distinct()
@@ -707,6 +725,7 @@ def _fx_rates_frame(spark: object, table_path: Path):
         .withColumn("rate_to_rub", F.lit(1.0))
         .withColumn("source_id", F.lit("policy_identity_rate"))
         .withColumn("__fx_available_ts", F.col("rate_date").cast("timestamp"))
+        .withColumn("__fx_capture_ts", F.col("__fx_available_ts"))
         .withColumn("source_document_hash", F.lit("policy_identity_rate"))
     )
     return (
@@ -718,6 +737,7 @@ def _fx_rates_frame(spark: object, table_path: Path):
             "clearing_type",
             "rate_to_rub",
             "__fx_available_ts",
+            F.col("fetched_at_utc").alias("__fx_capture_ts"),
             "source_id",
             "source_document_hash",
         )
@@ -737,7 +757,7 @@ def _asset_risk_parameters_frame(spark: object, limits_path: Path, staticparams_
             _column_or_json(dataframe, "updatetime", "UPDATETIME", "update_time", "UPDATE_TIME"),
         )
 
-    def _source_available_ts(dataframe):
+    def _source_publication_ts(dataframe):
         # Normalized timestamps are UTC; native ISS updatetime is Moscow local.
         return F.coalesce(
             F.to_timestamp(_optional_column(dataframe, "update_time")),
@@ -746,6 +766,12 @@ def _asset_risk_parameters_frame(spark: object, limits_path: Path, staticparams_
                 "Europe/Moscow",
             ),
         )
+
+    def _source_available_ts(dataframe):
+        # A late backfill cannot retroactively establish availability.
+        published = F.col("__source_update_ts")
+        received = _optional_column(dataframe, "fetched_at_utc", "timestamp")
+        return F.when(published.isNotNull() & received.isNotNull(), F.greatest(published, received))
 
     def _latest_snapshot(frame, source_hash_column: str, history_column: str, history_fields):
         snapshot_window = Window.partitionBy("assetcode", "risk_session_date").orderBy(
@@ -785,13 +811,14 @@ def _asset_risk_parameters_frame(spark: object, limits_path: Path, staticparams_
         .withColumn("mr2", _column_or_json(limits_raw, "mr2", "MR2").cast("double"))
         .withColumn("mr3", _column_or_json(limits_raw, "mr3", "MR3").cast("double"))
         .withColumn("source_limits_hash", F.col("source_document_hash"))
-        .withColumn("__limits_available_ts", _source_available_ts(limits_raw))
         .withColumn("__source_update_text", _source_update_text(limits_raw))
-        .withColumn("__source_update_ts", F.to_timestamp(F.col("__source_update_text")))
+        .withColumn("__source_update_ts", _source_publication_ts(limits_raw))
+        .withColumn("__limits_available_ts", _source_available_ts(limits_raw))
         .where(F.col("assetcode").isNotNull() & F.col("risk_session_date").isNotNull()),
         "source_limits_hash",
         "__limits_history",
         [
+            F.col("__source_update_ts").alias("published_at"),
             F.col("__limits_available_ts").alias("available_from_ts"),
             F.col("source_limits_hash").alias("source_hash"),
             F.col("mr1"),
@@ -818,13 +845,14 @@ def _asset_risk_parameters_frame(spark: object, limits_path: Path, staticparams_
             _column_or_json(static_raw, "radius_pct", "radius", "RADIUS").cast("double"),
         )
         .withColumn("source_staticparams_hash", F.col("source_document_hash"))
-        .withColumn("__static_available_ts", _source_available_ts(static_raw))
         .withColumn("__source_update_text", _source_update_text(static_raw))
-        .withColumn("__source_update_ts", F.to_timestamp(F.col("__source_update_text")))
+        .withColumn("__source_update_ts", _source_publication_ts(static_raw))
+        .withColumn("__static_available_ts", _source_available_ts(static_raw))
         .where(F.col("assetcode").isNotNull() & F.col("risk_session_date").isNotNull()),
         "source_staticparams_hash",
         "__static_history",
         [
+            F.col("__source_update_ts").alias("published_at"),
             F.col("__static_available_ts").alias("available_from_ts"),
             F.col("source_staticparams_hash").alias("source_hash"),
             F.col("source_radius_pct").alias("radius_pct"),
@@ -1020,8 +1048,14 @@ def _with_latest_margin_calibration(
     rank = F.col("maturity_rank")
     official = F.col("official_initial_margin")
     formula = F.col("margin_radius_adjusted")
+    session_end = _optional_column(economics, "__session_end", "timestamp")
     valid = (
         (F.col("__contract_available_ts") <= start)
+        # Replacing a whole trade_date can leave a late revision as the
+        # only observation. Its original fixing time alone cannot admit it.
+        & ((F.col("quote_currency") == "RUB") | (F.col("__fx_capture_ts") <= start))
+        & (_optional_column(economics, "effective_session_source") == "canonical_session_calendar")
+        & (session_end > start)
         & (F.col("expiration_date") >= F.col("effective_session_date"))
         & (F.col("economics_session_date") <= F.col("effective_session_date"))
         & (end.isNull() | (start < end))
@@ -1029,11 +1063,8 @@ def _with_latest_margin_calibration(
         & (F.length(F.trim("clearing_type")) > 0)
     )
     valid_official = valid & finite_positive(official)
-    session_end = _optional_column(economics, "__session_end", "timestamp")
     valid_formula = (
         valid
-        & (_optional_column(economics, "effective_session_source") == "canonical_session_calendar")
-        & (session_end > start)
         & (F.col("clearing_type") == "mc")
         & finite_positive(formula)
         & (F.col("__formula_available_ts") <= start)
@@ -1131,7 +1162,7 @@ def _with_latest_margin_calibration(
             F.least(
                 end,
                 pair.end,
-                F.when(pair.isNotNull(), session_end),
+                F.when(valid_official | pair.isNotNull(), session_end),
             ),
         )
         .drop("__pairs", "__selected", "__pair")
@@ -1176,19 +1207,19 @@ def _filter_non_session_contract_specs(
         spark = contract_specs.sparkSession
         session_dates = (
             read_spark_delta(spark, str(canonical_session_calendar_path))
-            .select(F.col("session_date").alias("__calendar_session_date"))
-            .where(F.col("__calendar_session_date").isNotNull())
+            .select("instrument_id", F.col("session_date").alias("trade_date"))
+            .where(F.col("trade_date").isNotNull())
             .distinct()
         )
-        session_bounds = session_dates.agg(
-            F.min("__calendar_session_date").alias("__min_calendar_session_date"),
-            F.max("__calendar_session_date").alias("__max_calendar_session_date"),
+        session_bounds = session_dates.groupBy("instrument_id").agg(
+            F.min("trade_date").alias("__min_calendar_session_date"),
+            F.max("trade_date").alias("__max_calendar_session_date"),
         )
         filtered = filtered.join(
-            session_dates,
-            F.col("trade_date") == F.col("__calendar_session_date"),
+            session_dates.withColumn("__calendar_session_date", F.col("trade_date")),
+            ["instrument_id", "trade_date"],
             "left",
-        ).crossJoin(session_bounds)
+        ).join(session_bounds, "instrument_id", "left")
     else:
         filtered = (
             filtered.withColumn("__calendar_session_date", F.lit(None).cast("date"))
@@ -1199,16 +1230,15 @@ def _filter_non_session_contract_specs(
     weekend_without_support = F.col("__economics_support_date").isNull() & F.dayofweek(
         F.col("trade_date")
     ).isin(1, 7)
-    known_calendar_non_session_without_support = (
-        F.col("__economics_support_date").isNull()
-        & F.col("__calendar_session_date").isNull()
-        & F.col("__min_calendar_session_date").isNotNull()
-        & (F.col("trade_date") >= F.col("__min_calendar_session_date"))
-        & (F.col("trade_date") <= F.col("__max_calendar_session_date"))
+    # Inside its coverage, the instrument calendar alone determines whether
+    # a Saturday is tradable. Neither another instrument nor RMS can change it.
+    covered = F.col("trade_date").between(
+        F.col("__min_calendar_session_date"), F.col("__max_calendar_session_date")
     )
-    return filtered.where(
-        ~(weekend_without_support | known_calendar_non_session_without_support)
-    ).drop(
+    excluded = F.when(covered, F.col("__calendar_session_date").isNull()).otherwise(
+        weekend_without_support
+    )
+    return filtered.where(~excluded).drop(
         "__economics_support_date",
         "__calendar_session_date",
         "__min_calendar_session_date",
@@ -1338,9 +1368,13 @@ def _economics_frame(
         risk_available_ts = F.greatest(
             limits_snapshot.available_from_ts, static_snapshot.available_from_ts
         )
+        # A dated future publication cannot disable the default radius.
+        # An undated observation cannot justify the default on its own.
+        undated_static = F.exists(
+            F.col("risk.__static_history"), lambda snapshot: snapshot.available_from_ts.isNull()
+        )
         risk_eligible = limits_snapshot.isNotNull() & (
-            ~F.coalesce(F.size(F.col("risk.__static_history")) > F.lit(0), F.lit(False))
-            | static_snapshot.isNotNull()
+            static_snapshot.isNotNull() | ~F.coalesce(undated_static, F.lit(False))
         )
         risk_values = {
             "mr1": limits_snapshot.mr1,
@@ -1441,6 +1475,9 @@ def _economics_frame(
     uses_rule = F.col("rule.rule_id").isNotNull()
     fx_available = F.when(uses_rule, F.col("step_fx.__fx_available_ts")).otherwise(
         F.col("fx.__fx_available_ts")
+    )
+    fx_capture = F.when(uses_rule, F.col("step_fx.__fx_capture_ts")).otherwise(
+        F.col("fx.__fx_capture_ts")
     )
     resolved_fx_rate = F.when(
         fx_available <= F.col("spec.effective_from_ts"),
@@ -1581,6 +1618,7 @@ def _economics_frame(
                     F.col("spec.effective_session_source").alias("effective_session_source"),
                     F.col("spec.__contract_available_ts").alias("contract_available_ts"),
                     fx_available.alias("fx_available_ts"),
+                    fx_capture.alias("fx_capture_ts"),
                 )
             ),
         )
@@ -1638,6 +1676,7 @@ def _economics_frame(
         F.col("spec.__session_end").alias("__session_end"),
         F.col("spec.effective_session_source").alias("effective_session_source"),
         F.col("spec.__contract_available_ts").alias("__contract_available_ts"),
+        fx_capture.alias("__fx_capture_ts"),
         F.when(
             fx_available.isNotNull() & F.col("risk.__risk_available_from_ts").isNotNull(),
             F.greatest(

@@ -167,6 +167,54 @@ def verify_research(db, src, release):
         assert exits == int(inst == "FUT_NASD" and mode == "pit_active_front")
 
 
+def verify_closed_session(db, candidate):
+    sql = (candidate / "bench/resident_pair_economics.sql").read_text(encoding="utf-8")
+    dates = sql[
+        sql.index("CREATE TEMP TABLE dates AS") : sql.index("CREATE TEMP TABLE daily_risk AS")
+    ]
+    db.execute("""
+        CREATE SCHEMA prepared;
+        CREATE TEMP TABLE calendar AS SELECT 'FUT_NA' instrument_id, day AS session_date,
+             day::TIMESTAMPTZ AS open_ts
+        FROM (VALUES (DATE '2026-06-19'), (DATE '2026-06-22')) t(day);
+        INSERT INTO calendar VALUES ('FUT_OTHER','2026-06-20','2026-06-20');
+        CREATE TABLE prepared.canonical_contract_parameters AS
+          SELECT 'NA' assetcode, d trade_date
+          FROM (VALUES (DATE '2026-06-19'),(DATE '2026-06-20')) t(d);
+        CREATE TEMP TABLE supported AS SELECT DATE '2026-06-20' d;
+    """)
+    db.execute(dates)
+    assert db.execute("""
+        SELECT trade_date::VARCHAR,effective_session_date::VARCHAR,effective_session_source
+        FROM dates ORDER BY trade_date
+    """).fetchall() == [("2026-06-19", "2026-06-22", "canonical_session_calendar")]
+
+
+def verify_risk_capture(db, candidate):
+    sql = (candidate / "bench/resident_pair_economics.sql").read_text(encoding="utf-8")
+    risk = sql[
+        sql.index("CREATE TEMP TABLE daily_risk AS") : sql.index("CREATE TEMP TABLE linked AS")
+    ]
+    db.execute("""
+        CREATE SCHEMA rates;
+        CREATE TABLE rates.canonical_asset_risk_parameters AS SELECT 'NA' assetcode,
+           DATE '2026-12-09' risk_session_date,
+           'l' source_limits_hash, 's' source_staticparams_hash;
+        CREATE TABLE rates.raw_moex_rms_limits AS
+          SELECT 'NA' assetcode, DATE '2026-12-09' trade_date,
+          'l' source_document_hash, TIMESTAMPTZ '2026-12-09 16:00:00+00' update_time,
+          TIMESTAMPTZ '2026-12-09 16:01:00+00' fetched_at_utc;
+        CREATE TABLE rates.raw_moex_rms_staticparams AS
+          SELECT * REPLACE ('s' AS source_document_hash,
+             fetched_at_utc+interval 3 day AS fetched_at_utc)
+          FROM rates.raw_moex_rms_limits;
+    """)
+    db.execute(risk)
+    assert db.execute("""
+        SELECT available_ts=TIMESTAMPTZ '2026-12-12 16:01:00+00' FROM daily_risk
+    """).fetchone() == (True,)
+
+
 def test_pinned_duckdb_release(tmp_path):
     path = os.getenv("TA3000_MONEY_READONLY_ROOT")
     if not path:
@@ -200,5 +248,8 @@ def test_pinned_duckdb_release(tmp_path):
     with duckdb.connect(config=config) as db:
         assert replay(db, source, candidate, policy) == 0
         verify_research(db, src, candidate)
+    with duckdb.connect(config=config) as db:
+        verify_closed_session(db, candidate)
+        verify_risk_capture(db, candidate)
     assert json.loads(current.read_bytes())["id"] == PIN
     assert dbfile.stat().st_mtime_ns == modified

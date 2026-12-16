@@ -64,9 +64,9 @@ CREATE TEMP TABLE final_rows AS
     lead(effective_from_ts) OVER (
       PARTITION BY contract_id,clearing_type ORDER BY effective_from_ts,economics_session_date
     ),
-    CASE WHEN margin_calibration_factor IS NOT NULL THEN
+    CASE WHEN margin_required_no_buffer IS NOT NULL THEN
         coalesce(c.next_open,c.close_ts+INTERVAL 1 MICROSECOND,
-                 error('missing calibration interval'))
+                 error('missing margin interval'))
     END
  ) AS effective_to_ts)
  FROM combined f LEFT JOIN (
@@ -89,6 +89,38 @@ def economics(sql):
         before,
         "min(session_open_ts) open_ts",
         "min(session_open_ts) open_ts,max(session_close_ts) close_ts",
+    )
+    before = replace(
+        before,
+        "l.update_time IS NOT NULL AND "
+        "(r.source_staticparams_hash IS NULL OR s.update_time IS NOT NULL)",
+        "l.update_time IS NOT NULL AND l.fetched_at_utc IS NOT NULL "
+        "AND (r.source_staticparams_hash IS NULL OR "
+        "(s.update_time IS NOT NULL AND s.fetched_at_utc IS NOT NULL))",
+    )
+    before = replace(
+        before,
+        "greatest(l.update_time,s.update_time) END available_ts",
+        "greatest(l.update_time,l.fetched_at_utc,s.update_time,s.fetched_at_utc) END available_ts",
+    )
+    # Within known coverage only this instrument's own calendar admits source days.
+    start = before.index("sessions AS (SELECT DISTINCT session_date FROM calendar)")
+    end = before.index("next AS (SELECT d.*", start)
+    before = (
+        before[:start]
+        + """bounds AS (
+      SELECT instrument_id,min(session_date) first_day,max(session_date) last_day
+      FROM calendar GROUP BY instrument_id
+    ), admitted AS (
+      SELECT d.* FROM input d LEFT JOIN supported s ON d.trade_date=s.d
+      LEFT JOIN bounds b ON b.instrument_id=d.instrument_id
+      LEFT JOIN calendar c ON d.instrument_id=c.instrument_id AND d.trade_date=c.session_date
+      WHERE CASE WHEN d.trade_date BETWEEN b.first_day AND b.last_day
+        THEN c.session_date IS NOT NULL
+        ELSE s.d IS NOT NULL OR dayofweek(d.trade_date) NOT IN (0,6) END
+    ),
+"""
+        + before[end:]
     )
     tail = sql.index("CREATE TEMP TABLE final_rows")
     after = sql[sql.index("CREATE TEMP TABLE proposal AS") : tail]
