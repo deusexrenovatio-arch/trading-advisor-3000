@@ -5,6 +5,8 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
+from .results import require_current_money
+
 STRATEGY_EVALUATION_PROFILE_VERSION = "strategy-evaluation-profile.v1"
 APPROVED_UNIVERSE_PROFILE = "approved-universe-v1"
 
@@ -204,6 +206,7 @@ def build_strategy_evaluation_profiles(
     same evaluation after projection; they do not create a second decision layer.
     """
 
+    require_current_money(ranking_rows)
     candidates = list(candidate_rows or ())
     by_ranking, by_series = _candidate_index(candidates)
     active_instruments = _active_instrument_counts(ranking_rows)

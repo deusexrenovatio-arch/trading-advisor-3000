@@ -6,14 +6,20 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import product
 from time import perf_counter
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence, cast
 
 import numpy as np
 import pandas as pd
 import vectorbt as vbt
 from numba import njit
+from vectorbt.generic.drawdowns import Drawdowns
 from vectorbt.portfolio import enums
+from vectorbt.returns.accessors import ReturnsDFAccessor
 
+from trading_advisor_3000.product_plane.research.datasets.bar_usage import (
+    ENTRY_ALLOWED,
+    EXIT_ALLOWED,
+)
 from trading_advisor_3000.product_plane.research.io.loaders import ResearchSeriesFrame
 from trading_advisor_3000.product_plane.research.strategies import StrategySpec
 
@@ -22,7 +28,10 @@ from .money import (
     MONEY_MODEL_VERSION,
     MONEY_SOURCE,
     SIZING_MODE_RISK_PER_TRADE,
+    MoneyModelError,
     MoneySizingConfig,
+    execution_as_of_ts,
+    execution_costs,
     execution_economics_from_row,
     prepare_money_surface,
     trade_ledger_from_vectorbt_records,
@@ -59,6 +68,8 @@ METADATA_COLUMNS = {
     "source_bars_hash",
     "source_indicators_hash",
     "source_inputs_hash",
+    "economics_effective_to_ts",
+    "execution_roll_exit",
     "row_count",
     "warmup_span",
     "null_warmup_span",
@@ -189,10 +200,18 @@ class BacktestEngineConfig:
             raise ValueError("initial_cash must be positive")
         if self.position_size <= 0:
             raise ValueError("position_size must be positive")
-        if self.fees_bps < 0:
-            raise ValueError("fees_bps must be non-negative")
-        if self.slippage_bps < 0:
-            raise ValueError("slippage_bps must be non-negative")
+        costs = (
+            self.fees_bps,
+            self.slippage_bps,
+            self.commission_per_contract,
+            self.slippage_ticks,
+        )
+        if not all(np.isfinite(cost) and cost >= 0 for cost in costs):
+            raise ValueError("execution costs must be finite and non-negative")
+        if self.fees_bps and self.commission_per_contract:
+            raise ValueError("choose fees_bps or commission_per_contract")
+        if self.slippage_bps and self.slippage_ticks:
+            raise ValueError("choose slippage_bps or slippage_ticks")
         if self.window_count <= 0:
             raise ValueError("window_count must be positive")
         if self.signal_shift_bars < 0:
@@ -205,10 +224,6 @@ class BacktestEngineConfig:
             raise ValueError("max_contracts must be positive when provided")
         if self.max_margin_fraction is not None and self.max_margin_fraction <= 0:
             raise ValueError("max_margin_fraction must be positive when provided")
-        if self.commission_per_contract < 0:
-            raise ValueError("commission_per_contract must be non-negative")
-        if self.slippage_ticks < 0:
-            raise ValueError("slippage_ticks must be non-negative")
 
 
 @dataclass(frozen=True)
@@ -1213,12 +1228,22 @@ def build_input_bundle(
         "price_space",
         "series_id",
         "series_mode",
+        "execution_close",
+        "execution_roll_exit",
+        "bar_usage_flags",
+        "bar_end_ts",
+        "session_close_ts",
+        "volume",
+        "execution_min_step",
+        "execution_fx_rate_to_rub",
+        "execution_last_settle_price",
         "execution_step_price_rub",
         "execution_lot_volume",
         "execution_tick_value_currency",
         "execution_margin_required_estimate",
         "execution_margin_buffer_pct",
         "economics_effective_from_ts",
+        "economics_effective_to_ts",
         "economics_model_version",
     )
     execution_metadata: dict[str, pd.DataFrame] = {}
@@ -1252,7 +1277,7 @@ def build_input_bundle(
             execution_source["ts"] if "ts" in execution_source.columns else execution_source.index,
             utc=True,
         )
-        execution_metadata[series.instrument_id] = metadata.reindex(close_index)
+        metadata["timeframe"] = series.timeframe
         price_space = (
             signal_source["price_space"].iloc[0]
             if "price_space" in signal_source.columns and not signal_source.empty
@@ -1270,6 +1295,20 @@ def build_input_bundle(
             else series.series_id or series.contract_id
         )
         series_modes[series.instrument_id] = str(series_mode or series.series_mode)
+        if series_modes[series.instrument_id] == "contract":
+            # The OI leader in canonical_roll_map can change independently of
+            # this fixed instrument. It must not redirect either side of a fill.
+            if (
+                "contract_id" in execution_source
+                and not execution_source["contract_id"].eq(series.contract_id).all()
+            ):
+                raise MoneyModelError("MONEY_EXECUTION_INPUT", "Inconsistent fixed contract_id")
+            metadata["active_contract_id"] = series.contract_id
+            metadata["roll_epoch"] = 0
+            metadata["roll_event_id"] = None
+            metadata["is_roll_bar"] = False
+            metadata["execution_roll_exit"] = False
+        execution_metadata[series.instrument_id] = metadata.reindex(close_index)
         series_ids[series.instrument_id] = str(series_id or series.series_id or series.contract_id)
     return VectorBTInputBundle(
         index=close_index,
@@ -1582,9 +1621,7 @@ def _reshape_surface(values: np.ndarray) -> np.ndarray:
 
 def _broadcast_stop(close: np.ndarray, atr: np.ndarray, param_values: np.ndarray) -> np.ndarray:
     safe_close = np.where(close == 0.0, np.nan, close)
-    return np.nan_to_num(
-        (atr[:, :, None] * param_values[None, None, :]) / safe_close[:, :, None], nan=0.0
-    )
+    return (atr[:, :, None] * param_values[None, None, :]) / safe_close[:, :, None]
 
 
 @njit
@@ -1766,8 +1803,11 @@ def build_signal_surface(
         ],
         names=("family_key", "surface_key", "template_key", "param_hash", "instrument_id"),
     )
-    close = _field_array(bundle, "close")
-    atr = _field_array(bundle, "atr_14") if "atr_14" in bundle.fields else np.ones_like(close)
+    execution_close, can_enter, roll_exit = _execution_bars(bundle, config.signal_shift_bars)
+    close = execution_close.to_numpy(dtype=float)
+    if "atr_14" not in bundle.fields:
+        raise MoneyModelError("MONEY_EXECUTION_INPUT", "Missing atr_14 for stop risk")
+    atr = _field_array(bundle, "atr_14")
     session_mask = _session_entry_mask(bundle.index, config.session_hours_utc)[:, None, None]
     diagnostics: dict[str, object] = {
         "surface_engine": "vectorbt.SignalFactory.from_choice_func",
@@ -1870,17 +1910,35 @@ def build_signal_surface(
     exits_frame = _frame(exits, "bool")
     short_entries_frame = _frame(short_entries, "bool")
     short_exits_frame = _frame(short_exits, "bool")
+    # Apply order admission after the signal delay. Calendar exits originate on
+    # the old contract itself, never from the next observed contract or gap.
+    entry_mask = _expand_instruments(can_enter, columns)
+    exit_mask = _expand_instruments(roll_exit, columns)
+    blocked = ((entries_frame | short_entries_frame) & ~entry_mask).to_numpy().nonzero()
+    bar_rejections = tuple(
+        {
+            "ts": bundle.index[i].isoformat(),
+            "param_hash": columns[j][3],
+            "instrument_id": columns[j][4],
+            "failure_code": "BAR_ENTRY_BLOCKED",
+            "failure_reason": "Entry excluded by liquidity, bar usage or contract boundary",
+            "money_source": MONEY_SOURCE,
+        }
+        for i, j in zip(*blocked, strict=True)
+    )
+    entries_frame &= entry_mask
+    short_entries_frame &= entry_mask
+    exits_frame |= exit_mask
+    short_exits_frame |= exit_mask
     sl_stop_frame = _frame(sl_stop)
     tp_stop_frame = _frame(tp_stop)
     long_intent_frame = _frame(long_state, "bool")
     short_intent_frame = _frame(short_state, "bool")
-    metadata_by_instrument = bundle.metadata.get("execution_metadata", {})
-    if not isinstance(metadata_by_instrument, Mapping):
-        metadata_by_instrument = {}
+    metadata_by_instrument = _instrument_map(bundle, "execution_metadata")
     money_prepared = prepare_money_surface(
         entries=entries_frame,
         short_entries=short_entries_frame,
-        close=_expanded_close(bundle, columns),
+        close=_expand_instruments(execution_close, columns),
         sl_stop=sl_stop_frame,
         metadata_by_instrument=metadata_by_instrument,
         initial_cash=config.initial_cash,
@@ -1899,7 +1957,8 @@ def build_signal_surface(
     diagnostics["money_source"] = MONEY_SOURCE
     diagnostics["sizing_mode"] = config.sizing_mode
     diagnostics["equity_mode"] = MONEY_EQUITY_MODE
-    diagnostics["money_rejection_count"] = len(money_prepared.rejection_events)
+    rejection_events = bar_rejections + money_prepared.rejection_events
+    diagnostics["money_rejection_count"] = len(rejection_events)
 
     surface_id = "VSURF-" + _stable_hash(
         f"{search_run_id}|{spec.family_key}|{','.join(param_hashes)}"
@@ -1935,7 +1994,7 @@ def build_signal_surface(
         money_risk_cash=money_prepared.risk_cash,
         money_risk_per_contract=money_prepared.risk_per_contract,
         money_margin_required=money_prepared.margin_required,
-        money_rejection_events=money_prepared.rejection_events,
+        money_rejection_events=rejection_events,
         diagnostics=diagnostics,
     )
 
@@ -2713,12 +2772,68 @@ def _squeeze_release_signals(
     return _legacy_signal_payload(frame, strategy_spec, params, config)
 
 
-def _expanded_close(bundle: VectorBTInputBundle, columns: pd.MultiIndex) -> pd.DataFrame:
-    close_name = "execution_close" if "execution_close" in bundle.fields else "close"
-    close = _numeric_frame(bundle.field(close_name))
-    param_count = len(columns.get_level_values("param_hash").unique())
-    data = np.concatenate([close.to_numpy(dtype=float) for _ in range(param_count)], axis=1)
-    return pd.DataFrame(data, index=bundle.index, columns=columns)
+def _instrument_map(bundle: VectorBTInputBundle, key: str) -> Mapping[str, Any]:
+    values = bundle.metadata.get(key)
+    if not isinstance(values, Mapping) or set(values) != set(bundle.instruments):
+        raise MoneyModelError("MONEY_EXECUTION_INPUT", f"Missing or incomplete {key}")
+    return values
+
+
+def _execution_bars(
+    bundle: VectorBTInputBundle, shift: int
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Resolve native marks, admissible entries and scheduled exits in instrument space."""
+    close = _numeric_frame(bundle.field("close")).copy()
+    entries = pd.DataFrame(False, index=close.index, columns=close.columns)
+    exits = entries.copy()
+    modes = _instrument_map(bundle, "series_modes")
+    spaces = _instrument_map(bundle, "signal_price_spaces")
+    for instrument, meta in _instrument_map(bundle, "execution_metadata").items():
+        native = modes[instrument] == "contract" and spaces[instrument] == "native"
+        if not native:
+            required = {"execution_close", "active_contract_id", "volume", "bar_usage_flags"}
+            missing = required.difference(meta.columns)
+            if missing:
+                raise MoneyModelError("MONEY_EXECUTION_INPUT", f"Missing {sorted(missing)}")
+        present = close[instrument].notna()
+        if "execution_close" in meta:
+            close[instrument] = pd.to_numeric(meta["execution_close"], errors="coerce")
+        prices = close[instrument]
+        if (present & (~np.isfinite(prices) | ~prices.gt(0))).any():
+            raise MoneyModelError("MONEY_EXECUTION_INPUT", "Invalid native execution_close")
+        liquid = present.copy()
+        if "volume" in meta:
+            liquid &= pd.to_numeric(meta["volume"], errors="coerce").gt(0)
+        allowed = liquid.copy()
+        if "bar_usage_flags" in meta:
+            flags = meta["bar_usage_flags"].fillna(0).astype(int)
+            liquid &= (flags & EXIT_ALLOWED) != 0
+            allowed &= (flags & ENTRY_ALLOWED) != 0
+        # A non-executable bar cannot trigger a stop at a stale quote.
+        close[instrument] = prices.where(liquid)
+        if "execution_roll_exit" in meta:
+            scheduled = meta["execution_roll_exit"].eq(True).fillna(False)
+            exits[instrument] = scheduled & liquid
+            allowed &= ~scheduled
+        if "is_roll_bar" in meta:
+            allowed &= ~meta["is_roll_bar"].eq(True)
+        # A held level can trigger an invalid breakout on the boundary and
+        # otherwise place an order even after execution resumes.
+        permitted = allowed & liquid
+        entries[instrument] = permitted & permitted.shift(shift, fill_value=False)
+        if "active_contract_id" in meta:
+            active = meta["active_contract_id"]
+            if not native and (present & (active.isna() | active.eq(""))).any():
+                raise MoneyModelError("MONEY_EXECUTION_INPUT", "Missing active_contract_id")
+            if not native:
+                entries[instrument] &= active.eq(active.shift(shift))
+    return close, entries, exits
+
+
+def _expand_instruments(frame: pd.DataFrame, columns: pd.MultiIndex) -> pd.DataFrame:
+    expanded = frame.loc[:, columns.get_level_values("instrument_id")].copy()
+    expanded.columns = columns
+    return expanded
 
 
 def run_surface_portfolio(
@@ -2729,7 +2844,8 @@ def run_surface_portfolio(
 ) -> vbt.Portfolio:
     fees = 0.0
     slippage = 0.0
-    close = _expanded_close(bundle, surface.columns)
+    execution_close, _, _ = _execution_bars(bundle, config.signal_shift_bars)
+    close = _expand_instruments(execution_close, surface.columns)
     timeframe = str(bundle.metadata["execution_tf"])
     size = surface.money_size
     return vbt.Portfolio.from_signals(
@@ -2744,30 +2860,14 @@ def run_surface_portfolio(
         slippage=slippage,
         sl_stop=surface.sl_stop,
         tp_stop=surface.tp_stop,
-        init_cash=config.initial_cash,
+        # Margin and stop risk already cap contracts. A spot cash check would
+        # compare quote units to rubles and partially fill a futures contract.
+        init_cash=enums.InitCashMode.Auto,
+        size_granularity=1.0,
+        allow_partial=False,
         cash_sharing=False,
         freq=_timeframe_freq(timeframe),
     )
-
-
-def _metric_series(columns: pd.MultiIndex, value: object, default: float = 0.0) -> pd.Series:
-    if isinstance(value, pd.DataFrame):
-        raw = value.mean(axis=0)
-    elif isinstance(value, pd.Series):
-        raw = value
-    else:
-        raw = pd.Series(
-            float(value) if value is not None and not pd.isna(value) else default, index=columns
-        )
-    result = pd.to_numeric(pd.Series(raw), errors="coerce").reindex(columns).fillna(default)
-    return result.astype(float)
-
-
-def _safe_metric(columns: pd.MultiIndex, callback: Any, default: float = 0.0) -> pd.Series:
-    try:
-        return _metric_series(columns, callback(), default=default)
-    except Exception:
-        return pd.Series(default, index=columns, dtype=float)
 
 
 def _records_by_col(records: pd.DataFrame) -> dict[int, list[dict[str, object]]]:
@@ -2789,13 +2889,8 @@ def _run_id(
     timeframe: str,
 ) -> str:
     return "BTRUN-" + _stable_hash(
-        f"{search_run_id}|{window_id}|{contract_id}|{instrument_id}|{timeframe}|{column}"
+        f"{MONEY_MODEL_VERSION}|{search_run_id}|{window_id}|{contract_id}|{instrument_id}|{timeframe}|{column}"
     )
-
-
-def _scalar_metric(series: pd.Series, column: tuple[object, ...]) -> float:
-    value = series.loc[column] if column in series.index else 0.0
-    return float(value) if value is not None and not pd.isna(value) else 0.0
 
 
 def collect_surface_rows(
@@ -2816,13 +2911,18 @@ def collect_surface_rows(
 ) -> dict[str, list[dict[str, object]]]:
     columns = surface.columns
     created_at = _created_at()
-    sharpe = _safe_metric(columns, portfolio.sharpe_ratio)
-    sortino = _safe_metric(columns, portfolio.sortino_ratio)
-    calmar = _safe_metric(columns, portfolio.calmar_ratio)
-    order_count = _safe_metric(columns, portfolio.orders.count).astype(int)
+    # Include the initial balance so the first loss creates a drawdown.
+    equity = np.full((len(bundle.index) + 1, len(columns)), np.nan)
+    equity[0, :] = config.initial_cash
+    assets = portfolio.assets()
+    previous = assets.shift(1, fill_value=0)
+    missed_exit = portfolio.close.isna() & (
+        (previous.gt(0) & surface.exits) | (previous.lt(0) & surface.short_exits)
+    )
+    quantity = assets.abs()
+    metadata_by_instrument = _instrument_map(bundle, "execution_metadata")
     trade_records = _records_by_col(portfolio.trades.records)
     order_records = _records_by_col(portfolio.orders.records)
-    drawdown_records = _records_by_col(portfolio.drawdowns.records)
     run_rows: list[dict[str, object]] = []
     stat_rows: list[dict[str, object]] = []
     param_result_rows: list[dict[str, object]] = []
@@ -2840,12 +2940,9 @@ def collect_surface_rows(
         )
         params = dict(param_lookup[param_id])
         contract_id = _contract_id_for_instrument(bundle, instrument_id)
-        metadata_by_instrument = bundle.metadata.get("execution_metadata", {})
-        metadata_frame = (
-            metadata_by_instrument.get(instrument_id)
-            if isinstance(metadata_by_instrument, Mapping)
-            else None
-        )
+        metadata_frame = metadata_by_instrument[instrument_id]
+        if not isinstance(metadata_frame, pd.DataFrame):
+            raise MoneyModelError("MONEY_EXECUTION_INPUT", "Missing execution metadata")
         series_ids = bundle.metadata.get("series_ids", {})
         series_modes = bundle.metadata.get("series_modes", {})
         signal_price_spaces = bundle.metadata.get("signal_price_spaces", {})
@@ -2906,8 +3003,6 @@ def collect_surface_rows(
             "started_at": created_at,
             "finished_at": created_at,
             "initial_cash": config.initial_cash,
-            "stop_ref": 0.0,
-            "target_ref": 0.0,
             "signal_price_space": str(signal_price_space),
             "execution_price_space": str(bundle.metadata.get("execution_price_space", "native")),
             "money_model_version": MONEY_MODEL_VERSION,
@@ -2919,26 +3014,60 @@ def collect_surface_rows(
             records=trade_records.get(col_index, []),
             run_row=row_seed,
             index=index,
-            metadata_frame=metadata_frame if isinstance(metadata_frame, pd.DataFrame) else None,
+            metadata_frame=metadata_frame,
             risk_cash_frame=surface.money_risk_cash[column],
             risk_per_contract_frame=surface.money_risk_per_contract[column],
             margin_required_frame=surface.money_margin_required[column],
+            fees_bps=config.fees_bps,
+            slippage_bps=config.slippage_bps,
             commission_per_contract=config.commission_per_contract,
             slippage_ticks=config.slippage_ticks,
         )
+        if missed_exit.iloc[:, col_index].any():
+            raise MoneyModelError("MONEY_UNAVAILABLE_EXIT", f"Unexecutable exit in {run_id}")
+        for exit_idx, cumulative_net in ledger.equity_points:
+            equity[exit_idx + 1, col_index] = config.initial_cash + cumulative_net
         money_metrics = ledger.aggregate_metrics
         money_trade_rows_by_id = {str(row["trade_id"]): dict(row) for row in ledger.trade_rows}
         total = float(money_metrics["total_return"])
         trades = int(money_metrics["trade_count"])
         fees = float(money_metrics["fees_paid"])
         slippage_total = float(money_metrics["slippage_paid"])
-        profit_factor_value = float(money_metrics["profit_factor"])
+        profit_factor_value = money_metrics["profit_factor"]
         win_rate_value = float(money_metrics["win_rate"])
         expectancy_value = float(money_metrics["avg_trade"])
         max_drawdown_value = float(money_metrics["max_drawdown"])
         net_pnl_value = float(money_metrics["net_pnl"])
         row_seed["trade_count"] = trades
         run_rows.append(row_seed)
+        current_trades = _trade_rows(
+            records=trade_records.get(col_index, []),
+            run_row=row_seed,
+            index=index,
+            metadata_frame=metadata_frame,
+            money_rows_by_trade_id=money_trade_rows_by_id,
+            sl_stop=surface.sl_stop[column],
+            tp_stop=surface.tp_stop[column],
+        )
+        trade_rows.extend(current_trades)
+        # Gross marked notional / initial RUB capital, averaged over all bars.
+        exposure = holding_bars = holding_minutes = 0.0
+        if trades:
+            qty = quantity.iloc[:, col_index]
+            held = qty > 0
+            marks = metadata_frame.get("execution_close", bundle.field("close")[instrument_id])
+            rub = (
+                marks
+                * metadata_frame["execution_step_price_rub"]
+                / metadata_frame["execution_min_step"]
+            )
+            if not np.isfinite(rub[held]).all():
+                raise MoneyModelError("MONEY_EXECUTION_INPUT", "Invalid held notional")
+            exposure = float((qty[held] * rub[held]).sum()) / (periods * config.initial_cash)
+            for trade in current_trades:
+                holding_bars += cast(int, trade["holding_bars"]) / trades
+                elapsed = pd.Timestamp(trade["exit_ts"]) - pd.Timestamp(trade["entry_ts"])
+                holding_minutes += elapsed.total_seconds() / (60 * trades)
         stat_row = {
             "backtest_run_id": run_id,
             "search_run_id": surface.search_run_id,
@@ -2960,17 +3089,14 @@ def collect_surface_rows(
             "params_hash": param_id,
             "total_return": total,
             "annualized_return": _annualized_return(total, periods=periods, timeframe=timeframe),
-            "sharpe": _scalar_metric(sharpe, column),
-            "sortino": _scalar_metric(sortino, column),
-            "calmar": _scalar_metric(calmar, column),
             "max_drawdown": max_drawdown_value,
             "profit_factor": profit_factor_value,
             "win_rate": win_rate_value,
             "expectancy": expectancy_value,
             "avg_trade": expectancy_value,
-            "avg_holding_bars": 0.0,
-            "turnover": float(_scalar_metric(order_count, column)) / max(float(periods), 1.0),
-            "exposure": 0.0,
+            "avg_holding_bars": holding_bars,
+            "turnover": len(order_records.get(col_index, [])) / max(periods, 1),
+            "exposure": exposure,
             "commission_total": fees,
             "slippage_total": slippage_total,
             "trade_count": trades,
@@ -2994,19 +3120,18 @@ def collect_surface_rows(
                 "params_json": params,
                 "indicator_plan_hash": surface.indicator_plan.plan_hash,
                 "net_pnl": net_pnl_value,
-                "sharpe": stat_row["sharpe"],
-                "sortino": stat_row["sortino"],
-                "calmar": stat_row["calmar"],
+                "total_return": total,
+                "annualized_return": stat_row["annualized_return"],
                 "max_drawdown": stat_row["max_drawdown"],
                 "profit_factor": stat_row["profit_factor"],
                 "win_rate": stat_row["win_rate"],
                 "avg_trade": stat_row["avg_trade"],
                 "trade_count": trades,
                 "turnover": stat_row["turnover"],
-                "avg_holding_minutes": 0.0,
+                "avg_holding_minutes": holding_minutes,
                 "fees_paid": fees,
                 "slippage_paid": slippage_total,
-                "exposure_avg": 0.0,
+                "exposure_avg": exposure,
                 "stress_label": "base",
                 "money_model_version": row_seed["money_model_version"],
                 "money_source": row_seed["money_source"],
@@ -3043,30 +3168,63 @@ def collect_surface_rows(
                     "created_at": created_at,
                 }
             )
-        trade_rows.extend(
-            _trade_rows(
-                records=trade_records.get(col_index, []),
-                run_row=row_seed,
-                index=index,
-                metadata_frame=metadata_frame if isinstance(metadata_frame, pd.DataFrame) else None,
-                money_rows_by_trade_id=money_trade_rows_by_id,
-            )
-        )
         order_rows.extend(
             _order_rows(
                 records=order_records.get(col_index, []),
                 run_row=row_seed,
                 index=index,
-                metadata_frame=metadata_frame if isinstance(metadata_frame, pd.DataFrame) else None,
+                metadata_frame=metadata_frame,
+                fees_bps=config.fees_bps,
+                slippage_bps=config.slippage_bps,
                 commission_per_contract=config.commission_per_contract,
                 slippage_ticks=config.slippage_ticks,
             )
         )
+
+    for event in surface.money_rejection_events:
+        gate_rows.append(
+            {
+                "search_run_id": surface.search_run_id,
+                "param_hash": event["param_hash"],
+                "gate_name": "money_entry",
+                "passed": 0,
+                "failure_code": event["failure_code"],
+                "failure_reason": event["failure_reason"],
+                "metric_snapshot_json": {
+                    **event,
+                    "window_id": window_id,
+                    "money_model_version": MONEY_MODEL_VERSION,
+                },
+                "created_at": created_at,
+            }
+        )
+    # Vectorbt still owns ratios and drawdown episodes. Only the ledger cash
+    # path has the correct multiplier, contract count and paid sides.
+    cash = pd.DataFrame(equity).ffill()
+    returns = ReturnsDFAccessor.from_value(
+        cash.iloc[1:], init_value=config.initial_cash, freq=_timeframe_freq(timeframe)
+    )
+    ratios = (
+        pd.DataFrame(
+            {
+                "sharpe": returns.sharpe_ratio(),
+                "sortino": returns.sortino_ratio(),
+                "calmar": returns.calmar_ratio(),
+            }
+        )
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.0)
+    )
+    drawdown_records = _records_by_col(Drawdowns.from_ts(cash).records)
+    for col_index, metrics in enumerate(ratios.to_dict("records")):
+        stat_rows[col_index].update(metrics)
+        param_result_rows[col_index].update(metrics)
         drawdown_rows.extend(
             _drawdown_rows(
                 records=drawdown_records.get(col_index, []),
-                run_row=row_seed,
+                run_row=run_rows[col_index],
                 index=index,
+                metadata_frame=metadata_by_instrument[str(run_rows[col_index]["instrument_id"])],
             )
         )
     return {
@@ -3100,33 +3258,25 @@ def _trade_rows(
     run_row: Mapping[str, object],
     index: Sequence[object],
     metadata_frame: pd.DataFrame | None = None,
-    money_rows_by_trade_id: Mapping[str, Mapping[str, object]] | None = None,
+    money_rows_by_trade_id: Mapping[str, Mapping[str, object]],
+    sl_stop: pd.Series,
+    tp_stop: pd.Series,
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for record in records:
         entry_idx = int(record.get("entry_idx", 0))
         exit_idx = int(record.get("exit_idx", entry_idx))
         entry_meta = _metadata_at(metadata_frame, entry_idx)
-        exit_meta = (
-            _metadata_at(metadata_frame, exit_idx) if 0 <= exit_idx < len(index) else entry_meta
-        )
+        exit_meta = _metadata_at(metadata_frame, exit_idx)
         entry_ts = (
-            pd.Timestamp(index[min(max(entry_idx, 0), len(index) - 1)])
-            .isoformat()
-            .replace("+00:00", "Z")
+            execution_as_of_ts(entry_meta, index[entry_idx]).isoformat().replace("+00:00", "Z")
         )
-        exit_ts = (
-            pd.Timestamp(index[min(max(exit_idx, 0), len(index) - 1)])
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
+        exit_ts = execution_as_of_ts(exit_meta, index[exit_idx]).isoformat().replace("+00:00", "Z")
         duration_bars = max(0, exit_idx - entry_idx)
-        direction = "long" if int(record.get("direction", 0)) == 0 else "short"
-        status = "closed" if int(record.get("status", 1)) == 1 else "open"
-        entry_fees = float(record.get("entry_fees", 0.0) or 0.0)
-        exit_fees = float(record.get("exit_fees", 0.0) or 0.0)
-        pnl = float(record.get("pnl", 0.0) or 0.0)
-        trade_id = f"{run_row['backtest_run_id']}-TRD-{int(record.get('id', 0)):04d}"
+        trade_id = f"{run_row['backtest_run_id']}-TRD-{int(cast(int, record['id'])):04d}"
+        trade = money_rows_by_trade_id[trade_id]
+        entry = cast(float, trade["entry_price"])
+        sign = 1 if trade["side"] == "long" else -1
         row = {
             "backtest_run_id": run_row["backtest_run_id"],
             "campaign_run_id": run_row["campaign_run_id"],
@@ -3141,21 +3291,12 @@ def _trade_rows(
             "timeframe": run_row["timeframe"],
             "window_id": run_row["window_id"],
             "param_hash": run_row["param_hash"],
-            "trade_id": trade_id,
-            "side": direction,
-            "status": status,
+            **trade,
             "entry_ts": entry_ts,
             "exit_ts": exit_ts,
-            "entry_price": float(record.get("entry_price", 0.0) or 0.0),
-            "exit_price": float(record.get("exit_price", 0.0) or 0.0),
-            "qty": abs(float(record.get("size", 0.0) or 0.0)),
-            "gross_pnl": pnl,
-            "net_pnl": pnl - (entry_fees + exit_fees),
-            "commission": entry_fees + exit_fees,
-            "slippage": 0.0,
             "holding_bars": duration_bars,
-            "stop_ref": run_row["stop_ref"],
-            "target_ref": run_row["target_ref"],
+            "stop_ref": entry * (1 - sign * float(sl_stop.iloc[entry_idx])),
+            "target_ref": entry * (1 + sign * float(tp_stop.iloc[entry_idx])),
             "signal_price_space": run_row.get("signal_price_space", "native"),
             "execution_price_space": run_row.get("execution_price_space", "native"),
             "entry_active_contract_id": str(
@@ -3175,8 +3316,6 @@ def _trade_rows(
             "entry_is_roll_bar": bool(entry_meta.get("is_roll_bar", False)),
             "exit_is_roll_bar": bool(exit_meta.get("is_roll_bar", False)),
         }
-        if money_rows_by_trade_id and trade_id in money_rows_by_trade_id:
-            row.update(dict(money_rows_by_trade_id[trade_id]))
         rows.append(row)
     return rows
 
@@ -3187,31 +3326,28 @@ def _order_rows(
     run_row: Mapping[str, object],
     index: Sequence[object],
     metadata_frame: pd.DataFrame | None = None,
-    commission_per_contract: float = 0.0,
-    slippage_ticks: float = 0.0,
+    commission_per_contract: float,
+    slippage_ticks: float,
+    fees_bps: float,
+    slippage_bps: float,
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for record in records:
         bar_index = int(record.get("idx", 0))
         meta = _metadata_at(metadata_frame, bar_index)
-        ts = (
-            pd.Timestamp(index[min(max(bar_index, 0), len(index) - 1)])
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
+        ts = execution_as_of_ts(meta, index[bar_index]).isoformat().replace("+00:00", "Z")
         action = "buy" if int(record.get("side", 0)) == 0 else "sell"
         price = float(record.get("price", 0.0) or 0.0)
         size = float(record.get("size", 0.0) or 0.0)
-        commission = float(record.get("fees", 0.0) or 0.0)
-        slippage = 0.0
         economics = execution_economics_from_row(
             meta,
             entry_price=price,
             commission_per_contract=commission_per_contract,
             slippage_ticks=slippage_ticks,
         )
-        commission = economics.commission_per_contract * abs(size)
-        slippage = economics.slippage_ticks * economics.tick_value * abs(size)
+        commission, slippage = execution_costs(
+            economics, price=price, qty=abs(size), fees_bps=fees_bps, slippage_bps=slippage_bps
+        )
         money_fields = {
             "money_model_version": economics.money_model_version,
             "money_source": economics.money_source,
@@ -3256,11 +3392,17 @@ def _order_rows(
 
 
 def _drawdown_rows(
-    *, records: Sequence[dict[str, object]], run_row: Mapping[str, object], index: Sequence[object]
+    *,
+    records: Sequence[dict[str, object]],
+    run_row: Mapping[str, object],
+    index: Sequence[object],
+    metadata_frame: pd.DataFrame,
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for record in records:
-        valley_idx = int(record.get("valley_idx", 0))
+        # Drawdowns additionally includes the opening balance at index zero.
+        valley_idx = int(cast(int, record["valley_idx"])) - 1
+        valley_ts = execution_as_of_ts(_metadata_at(metadata_frame, valley_idx), index[valley_idx])
         peak_val = float(record.get("peak_val", 0.0) or 0.0)
         valley_val = float(record.get("valley_val", 0.0) or 0.0)
         end_val = float(record.get("end_val", valley_val) or valley_val)
@@ -3273,9 +3415,7 @@ def _drawdown_rows(
                 "strategy_instance_id": run_row["strategy_instance_id"],
                 "family_key": run_row["family_key"],
                 "timeframe": run_row["timeframe"],
-                "ts": pd.Timestamp(index[min(max(valley_idx, 0), len(index) - 1)])
-                .isoformat()
-                .replace("+00:00", "Z"),
+                "ts": valley_ts.isoformat().replace("+00:00", "Z"),
                 "equity": valley_val,
                 "drawdown": peak_val - valley_val,
                 "drawdown_pct": drawdown_pct,
@@ -3454,6 +3594,7 @@ def _optimizer_provenance_components(
     components.update(
         {
             "optimizer_engine": "optuna",
+            "money_model_version": MONEY_MODEL_VERSION,
             "signal_generator": "vectorbt.SignalFactory.from_choice_func",
             "input_resolver": "mtf_input_resolver",
             "portfolio_engine": "vectorbt.Portfolio.from_signals",
@@ -3609,9 +3750,11 @@ def _run_optuna_family_search(
     ranking_policy = _optuna_ranking_policy(optimizer_policy)
     started_at = _created_at()
     search_run_id_base = "VBTSEARCH-" + _stable_hash(
+        f"{MONEY_MODEL_VERSION}|"
         f"{backtest_batch_id}|{search_spec.family_key}|{search_spec.template_key}|optuna|{policy['n_trials']}"
     )
     optimizer_study_id = "OPTSTUDY-" + _stable_hash(
+        f"{MONEY_MODEL_VERSION}|"
         f"{search_run_id_base}|{campaign_run_id}|{strategy_space_id}|{search_spec_id(search_spec)}"
     )
     all_split_windows = tuple(split_windows or ())
@@ -3692,7 +3835,7 @@ def _run_optuna_family_search(
         started: str,
     ) -> None:
         param_id = param_hash(_effective_search_spec_for_params(search_spec, row), row)
-        component_payload = dict(components)
+        component_payload = {**components, "money_model_version": MONEY_MODEL_VERSION}
         constraint_names, constraint_values = _trial_constraints_from_components(
             component_payload,
             constraints_passed=constraints_passed,
@@ -3915,7 +4058,7 @@ def _run_optuna_family_search(
                         row=dict(item["row"]),
                         spec=effective_spec,
                         extra={
-                            "failure": type(exc).__name__,
+                            "failure": getattr(exc, "failure_code", type(exc).__name__),
                             "constraint_names": ("evaluation_failure",),
                             "constraint_values": (1.0,),
                             "selection_owner": "optuna.study",
@@ -4129,6 +4272,7 @@ def _run_optuna_family_search(
             "finished_at": _created_at(),
             "study_config_json": {
                 **policy,
+                "money_model_version": MONEY_MODEL_VERSION,
                 "evaluated_param_count": len(evaluations),
                 "trial_row_count": len(optimizer_trial_rows),
                 "ask_tell_batch_size": batch_size,
@@ -4270,6 +4414,7 @@ def run_vectorbt_family_search(
         )
     all_params = _parameter_rows(search_spec)
     search_run_id_base = "VBTSEARCH-" + _stable_hash(
+        f"{MONEY_MODEL_VERSION}|"
         f"{backtest_batch_id}|{search_spec.family_key}|{search_spec.template_key}|{len(all_params)}"
     )
     search_run_rows: list[dict[str, object]] = []
@@ -4544,7 +4689,8 @@ def project_family_candidate(
         + _stable_hash(f"{search_spec.family_key}|{execution_series.instrument_id}|{params}"),
         config=config,
     )
-    close = _numeric_frame(bundle.field("close")).iloc[:, 0]
+    native, _, roll_exit = _execution_bars(bundle, config.signal_shift_bars)
+    close = native.iloc[:, 0]
     long_entries = surface.entries.iloc[:, 0].fillna(False)
     short_entries = surface.short_entries.iloc[:, 0].fillna(False)
     entry_candidates: list[tuple[int, str]] = []
@@ -4563,6 +4709,14 @@ def project_family_candidate(
     side = next(iter(latest_sides))
     freshness_bars = (len(close) - 1) - signal_index
     if freshness_bars > decision_lag_bars_max:
+        return None
+    if roll_exit.iloc[signal_index:, 0].any():
+        return None
+    meta = _instrument_map(bundle, "execution_metadata")[execution_series.instrument_id]
+    if (
+        "active_contract_id" in meta
+        and meta["active_contract_id"].iloc[signal_index:].nunique() > 1
+    ):
         return None
     entry_price = float(close.iloc[signal_index])
     if pd.isna(entry_price):
@@ -4584,7 +4738,11 @@ def project_family_candidate(
     signal_strength = max(
         0.0, min(1.0, 0.35 + (0.35 * min(risk_reward / 2.0, 1.0)) + (0.30 * freshness_score))
     )
-    ts_decision = str(execution_series.frame["ts"].iloc[signal_index])
+    ts_decision = (
+        execution_as_of_ts(_metadata_at(meta, signal_index), bundle.index[signal_index])
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
     context_id = "ICTX-" + _stable_hash(
         f"{dataset_version}|{indicator_set_version}|{derived_indicator_set_version}|{execution_series.contract_id}|{execution_series.timeframe}|{ts_decision}"
     )
