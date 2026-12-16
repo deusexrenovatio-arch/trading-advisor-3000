@@ -8,6 +8,7 @@ import pytest
 
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     read_delta_table_rows,
+    replace_delta_table_rows,
     write_delta_table_rows,
 )
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
@@ -27,6 +28,7 @@ from trading_advisor_3000.spark_jobs.moex_contract_economics_job import (
     _economics_frame,
     _fail_closed_on_missing_inputs,
     _fail_closed_on_step_price_rule_validation,
+    _filter_non_session_contract_specs,
     _fx_rates_frame,
     _with_latest_margin_calibration,
     _write_spark_delta_table,
@@ -359,15 +361,26 @@ def test_launch_risk_requires_publication_before_effective_interval(tmp_path, mo
         ("EXACT", "2026-06-27", "2026-06-27T00:00:00Z", None, 0.08),
         ("LATE", "2026-06-27", "2026-06-27T00:00:01Z", None, 0.09),
         ("UNKNOWN", "2026-06-27", None, None, 0.10),
+        ("LATE_FETCH", "2026-06-27", "2026-06-26T23:59:00Z", None, 0.15),
+        ("NO_FETCH", "2026-06-27", "2026-06-26T23:59:00Z", None, 0.16),
+        ("BACKSTATIC", "2026-06-27", "2026-06-26T23:59:00Z", None, 0.17),
+        ("NO_STATIC_FETCH", "2026-06-27", "2026-06-26T23:59:00Z", None, 0.18),
         ("PRIOR", "2026-06-25", "2026-06-25T19:00:00Z", None, 0.12),
         ("PRIOR", "2026-06-27", "2026-06-26T21:31:00Z", None, 0.99),
     ]
+    receipts = {
+        "EARLY": "2026-06-26T21:32:00Z",
+        "LATE_FETCH": "2026-06-27T00:00:01Z",
+        "NO_FETCH": None,
+        "UNKNOWN": "2026-06-26T23:59:00Z",
+    }
     write_delta_table_rows(
         table_path=paths["limits"],
         columns=_columns("raw_moex_rms_limits"),
         rows=[
             {
                 "assetcode": asset,
+                "fetched_at_utc": receipts.get(asset, stamp),
                 "trade_date": day,
                 "mr1": mr1,
                 "update_time": stamp,
@@ -377,15 +390,31 @@ def test_launch_risk_requires_publication_before_effective_interval(tmp_path, mo
             for asset, day, stamp, local_stamp, mr1 in cases
         ],
     )
+    write_delta_table_rows(
+        table_path=paths["staticparams"],
+        columns=_columns("raw_moex_rms_staticparams"),
+        rows=[
+            {
+                "assetcode": asset,
+                "trade_date": "2026-06-27",
+                "radius_pct": 99.0,
+                "update_time": "2026-06-26T23:58:00Z",
+                "fetched_at_utc": fetched,
+                "source_document_hash": f"static-{asset}",
+            }
+            for asset, fetched in [
+                ("BACKSTATIC", "2026-06-27T00:00:01Z"),
+                ("NO_STATIC_FETCH", None),
+            ]
+        ],
+    )
     spark = _create_spark_session("launch-risk-publication", "local[2]")
     try:
         specs = (
             _contract_specs_frame(spark, paths["contracts"])
             .withColumn(
                 "assetcode",
-                F.explode(
-                    F.array(*[F.lit(s) for s in ["EARLY", "EXACT", "LATE", "UNKNOWN", "PRIOR"]])
-                ),
+                F.explode(F.array(*[F.lit(s) for s in sorted({case[0] for case in cases})])),
             )
             .withColumn("contract_id", F.col("assetcode"))
         )
@@ -397,11 +426,15 @@ def test_launch_risk_requires_publication_before_effective_interval(tmp_path, mo
         assert rows["EARLY"]["mr1"] == pytest.approx(0.07)
         assert rows["EXACT"]["mr1"] == pytest.approx(0.08)
         assert rows["LATE"]["mr1"] is None
-        assert rows["UNKNOWN"]["mr1"] is None
+        for key in ("UNKNOWN", "LATE_FETCH", "NO_FETCH", "NO_STATIC_FETCH"):
+            assert rows[key]["mr1"] is None, key
+            assert rows[key]["margin_radius_adjusted"] is None, key
+        assert rows["BACKSTATIC"]["radius_pct"] == 15.0
+        assert rows["BACKSTATIC"]["radius_source"] == "policy_default"
         assert rows["PRIOR"]["mr1"] == pytest.approx(0.12)
         flags = json.loads(rows["EARLY"]["source_flags_json"])
         assert flags["risk_selection"] == "first_published_before_effective_session"
-        assert flags["risk_available_from_ts"].startswith("2026-06-26T21:31:00")
+        assert flags["risk_available_from_ts"].startswith("2026-06-26T21:32:00")
         assert (
             json.loads(rows["EARLY"]["source_document_hashes_json"])["limits"] == "EARLY-2026-06-27"
         )
@@ -409,7 +442,7 @@ def test_launch_risk_requires_publication_before_effective_interval(tmp_path, mo
         spark.stop()
 
 
-@pytest.mark.parametrize("static_history", ["absent", "eligible", "late_only"])
+@pytest.mark.parametrize("static_history", ["absent", "eligible", "late_only", "unknown"])
 def test_launch_risk_keeps_latest_eligible_same_day_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, static_history: str
 ) -> None:
@@ -429,6 +462,7 @@ def test_launch_risk_keeps_latest_eligible_same_day_publication(
                 "trade_date": "2026-06-27",
                 "mr1": mr1,
                 "update_time": stamp,
+                "fetched_at_utc": stamp,
                 "source_document_hash": source_hash,
             }
             for stamp, mr1, source_hash in [
@@ -449,6 +483,7 @@ def test_launch_risk_keeps_latest_eligible_same_day_publication(
                     "trade_date": "2026-06-27",
                     "radius_pct": radius,
                     "update_time": stamp,
+                    "fetched_at_utc": stamp or "2026-06-26T23:58:00Z",
                     "source_document_hash": source_hash,
                 }
                 for stamp, radius, source_hash in [
@@ -457,7 +492,11 @@ def test_launch_risk_keeps_latest_eligible_same_day_publication(
                         if static_history == "eligible"
                         else []
                     ),
-                    ("2026-06-27T00:01:00Z", 3.5, "later-static"),
+                    (
+                        None if static_history == "unknown" else "2026-06-27T00:01:00Z",
+                        3.5,
+                        "later-static",
+                    ),
                 ]
             ],
         )
@@ -488,7 +527,7 @@ def test_launch_risk_keeps_latest_eligible_same_day_publication(
         fx = _fx_rates_frame(spark, paths["fx"])
         row = _economics_frame(specs, fx, risk).first()
         flags = json.loads(row.source_flags_json)
-        if static_history == "late_only":
+        if static_history == "unknown":
             assert row.mr1 is None
             assert flags["risk_selection"] == "unavailable"
         else:
@@ -500,13 +539,86 @@ def test_launch_risk_keeps_latest_eligible_same_day_publication(
             if static_history == "eligible":
                 assert row.radius_pct == pytest.approx(0.5)
                 assert hashes["staticparams"] == "eligible-static"
+            else:
+                # A future publication must be indistinguishable from no publication.
+                assert row.radius_pct == pytest.approx(15.0)
+                assert row.radius_source == "policy_default"
+                assert hashes.get("staticparams") is None
 
         prior_specs = specs.withColumn("trade_date", F.to_date(F.lit("2026-06-29")))
         prior_fx = fx.withColumn("rate_date", F.to_date(F.lit("2026-06-29")))
         prior = _economics_frame(prior_specs, prior_fx, risk).first()
+        if static_history == "unknown":
+            assert prior.mr1 is None
+            return
         assert prior.mr1 == pytest.approx(0.99)
         assert json.loads(prior.source_document_hashes_json)["limits"] == "later-limit"
         assert json.loads(prior.source_flags_json)["risk_selection"] == "latest_prior_source_date"
+    finally:
+        spark.stop()
+
+
+def test_historical_fx_does_not_change_with_a_later_revision(tmp_path, monkeypatch):
+    _configure_windows_spark_runtime(tmp_path, monkeypatch)
+    paths = _write_single_day_raw_economics_fixture(
+        raw_root=tmp_path / "fx-sources", trade_date="2026-06-11", fx_clearing_type="mc"
+    )
+    source = read_delta_table_rows(paths["fx"], limit=1)[0]
+    later = {
+        **source,
+        "rate": 150.0,
+        "source_document_hash": "future-rate",
+        "fetched_at_utc": "2026-08-14T01:00:00Z",
+        "raw_payload_json": json.dumps({**json.loads(source["raw_payload_json"]), "rate": 150.0}),
+    }
+    revised = tmp_path / "revised.delta"
+    write_delta_table_rows(
+        table_path=revised,
+        columns=_columns("raw_moex_indicative_fx_rates"),
+        rows=[
+            later,
+            source,
+            source,
+            {**source, "fx_pair": "EUR/RUB"},
+            {**later, "fx_pair": "EUR/RUB", "fetched_at_utc": source["fetched_at_utc"]},
+            {**source, "fx_pair": "CNY/RUB", "fetched_at_utc": None},
+            {**source, "fx_pair": "HKD/RUB", "trade_time": "unknown"},
+            {**source, "clearing_type": "tc", "rate": 72.0},
+        ],
+    )
+    spark = _create_spark_session("causal-fx", "local[2]")
+    try:
+        for path in (paths["fx"], revised):
+            fx = _fx_rates_frame(spark, path)
+            rates = {(r.fx_pair, r.clearing_type): r for r in fx.collect()}
+            observed = rates["USD/RUB", "mc"]
+            assert observed.rate_to_rub == pytest.approx(71.9077)
+            assert observed.source_document_hash == source["source_document_hash"]
+        assert rates["USD/RUB", "tc"].rate_to_rub == 72.0
+        assert {pair for pair, _ in rates} == {"USD/RUB", "RUB/RUB"}
+        specs = _contract_specs_frame(spark, paths["contracts"])
+        risk = _asset_risk_parameters_frame(spark, paths["limits"], paths["staticparams"])
+        calendar = _session_calendar(tmp_path, "BR", "2026-06-15")
+
+        def economics(rates):
+            return _economics_frame(
+                specs, rates, risk, canonical_session_calendar_path=calendar
+            ).first()
+
+        row = economics(fx)
+        assert row.fx_rate_to_rub == pytest.approx(71.9077)
+        assert row.margin_required_estimate == pytest.approx(17721.61)
+        # A scoped refresh can leave only the revision with the old fixing time.
+        replace_delta_table_rows(
+            table_path=paths["fx"],
+            columns=_columns("raw_moex_indicative_fx_rates"),
+            predicate="trade_date = '2026-06-11'",
+            rows=[later],
+        )
+        replaced = economics(_fx_rates_frame(spark, paths["fx"]))
+        assert replaced.fx_rate_to_rub == 150.0
+        assert replaced.margin_required_estimate is None
+        assert replaced.model_quality == "unavailable"
     finally:
         spark.stop()
 
@@ -524,6 +636,26 @@ def _configure_windows_spark_runtime(
         hadoop_home = Path.cwd() / ".tmp" / "hadoop-winutils"
     monkeypatch.setenv("HADOOP_HOME", hadoop_home.as_posix())
     monkeypatch.setenv("TA3000_SPARK_RUNTIME_ROOT", (tmp_path / "spark-runtime").as_posix())
+
+
+def _session_calendar(tmp_path: Path, asset: str, *days: str) -> Path:
+    path = tmp_path / "canonical_session_calendar.delta"
+    write_delta_table_rows(
+        table_path=path,
+        columns=historical_data_delta_schema_manifest()["canonical_session_calendar"]["columns"],
+        rows=[
+            {
+                "instrument_id": f"FUT_{asset}",
+                "timeframe": "1d",
+                "session_date": day,
+                "session_open_ts": f"{day}T07:00:00Z",
+                "session_close_ts": f"{day}T20:50:00Z",
+                "session_class": "regular",
+            }
+            for day in days
+        ],
+    )
+    return path
 
 
 def _write_single_day_raw_economics_fixture(
@@ -782,6 +914,7 @@ def test_margin_quality_is_unavailable_when_formula_is_missing_despite_calibrati
             "TIMESTAMP '2020-01-28 00:00:00' AS effective_from_ts",
             "CAST(NULL AS TIMESTAMP) AS effective_to_ts",
             "TIMESTAMP '2020-01-27 19:00:00' AS __contract_available_ts",
+            "TIMESTAMP '2020-01-27 19:00:00' AS __fx_capture_ts",
             "TIMESTAMP '2020-01-27 20:00:00' AS __formula_available_ts",
             "DATE '2020-04-01' AS expiration_date",
             "'USD' AS quote_currency",
@@ -956,6 +1089,7 @@ def test_contract_economics_spark_job_materializes_canonical_side_tables(
         raw_rms_limits_path=raw_limits,
         raw_rms_staticparams_path=raw_staticparams,
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "BR", "2026-06-15"),
         run_id="economics-fixture",
         report_path=tmp_path / "evidence" / "contract-economics-report.json",
     )
@@ -1004,6 +1138,7 @@ def test_contract_economics_spark_job_uses_official_stepprice_for_si(
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "SI", "2026-07-10"),
         run_id="economics-si-stepprice-fixture",
     )
 
@@ -1043,6 +1178,7 @@ def test_contract_economics_spark_job_zeros_radius_for_pure_rub_contract(
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "SBER", "2026-07-10"),
         run_id="economics-pure-rub-radius-fixture",
     )
 
@@ -1056,17 +1192,18 @@ def test_contract_economics_spark_job_zeros_radius_for_pure_rub_contract(
 
 
 @pytest.mark.parametrize(
-    ("trade_date", "rule_id"),
+    ("trade_date", "effective_session", "rule_id"),
     [
-        ("2024-06-14", "BR-2022-2026-v1"),
-        ("2020-01-27", "BR-pre2022-v1"),
-        ("2018-06-26", "BR-pre2020-v1"),
+        ("2024-06-14", "2024-06-17", "BR-2022-2026-v1"),
+        ("2020-01-27", "2020-01-28", "BR-pre2022-v1"),
+        ("2018-06-26", "2018-06-27", "BR-pre2020-v1"),
     ],
 )
 def test_contract_economics_spark_job_reconstructs_historical_br_stepprice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     trade_date: str,
+    effective_session: str,
     rule_id: str,
 ) -> None:
     pytest.importorskip("pyspark.sql")
@@ -1098,6 +1235,7 @@ def test_contract_economics_spark_job_reconstructs_historical_br_stepprice(
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "BR", effective_session),
         run_id="economics-historical-br-stepprice",
     )
 
@@ -1193,6 +1331,9 @@ def test_contract_economics_spark_job_forbids_future_margin_even_for_matching_ra
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(
+            tmp_path, "BR", "2024-06-17", "2026-07-09", "2026-07-10"
+        ),
         run_id="economics-margin-calibration",
     )
 
@@ -1252,6 +1393,7 @@ def test_contract_economics_spark_job_rejects_historical_lotvolume_mismatch(
             raw_rms_limits_path=raw_paths["limits"],
             raw_rms_staticparams_path=raw_paths["staticparams"],
             output_dir=tmp_path / "canonical",
+            canonical_session_calendar_path=_session_calendar(tmp_path, "BR", "2024-06-17"),
             run_id="economics-historical-br-lotvolume-mismatch",
         )
 
@@ -1275,6 +1417,7 @@ def test_contract_economics_spark_job_rejects_missing_latest_stepprice(
             raw_rms_limits_path=raw_paths["limits"],
             raw_rms_staticparams_path=raw_paths["staticparams"],
             output_dir=tmp_path / "canonical",
+            canonical_session_calendar_path=_session_calendar(tmp_path, "BR", "2026-07-10"),
             run_id="economics-missing-latest-stepprice",
         )
 
@@ -1377,6 +1520,7 @@ def test_contract_economics_spark_job_deduplicates_rms_snapshots_by_update_time(
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "BR", "2026-01-06"),
         run_id="economics-rms-dedupe-fixture",
         report_path=tmp_path / "evidence" / "contract-economics-report.json",
     )
@@ -1414,7 +1558,7 @@ def test_contract_economics_spark_job_closes_effective_intervals(
     raw_fx = raw_root / "raw_moex_indicative_fx_rates.delta"
     raw_limits = raw_root / "raw_moex_rms_limits.delta"
     raw_staticparams = raw_root / "raw_moex_rms_staticparams.delta"
-    canonical_calendar = tmp_path / "canonical_session_calendar.delta"
+    canonical_calendar = _session_calendar(tmp_path, "BR", "2026-06-16", "2026-06-17")
 
     contract_rows = []
     fx_rows = []
@@ -1423,6 +1567,7 @@ def test_contract_economics_spark_job_closes_effective_intervals(
     for trade_date, settle_price, margin, fx_rate, official_step_price in (
         ("2026-06-11", 93.99, 17_721.61, 71.9077, None),
         ("2026-06-12", 94.25, 17_900.00, 72.1000, 7.21),
+        ("2026-06-16", 94.25, 17_900.00, 72.1000, 7.21),
     ):
         contract_rows.append(
             {
@@ -1500,9 +1645,9 @@ def test_contract_economics_spark_job_closes_effective_intervals(
             }
         )
 
-    fx_rows = [row for row in fx_rows if row["trade_date"] == "2026-06-12"]
-    limit_rows = [row for row in limit_rows if row["trade_date"] == "2026-06-12"]
-    static_rows = [row for row in static_rows if row["trade_date"] == "2026-06-12"]
+    fx_rows = [row for row in fx_rows if row["trade_date"] != "2026-06-11"]
+    limit_rows = [row for row in limit_rows if row["trade_date"] != "2026-06-11"]
+    static_rows = [row for row in static_rows if row["trade_date"] != "2026-06-11"]
 
     write_delta_table_rows(
         table_path=raw_contracts,
@@ -1524,27 +1669,6 @@ def test_contract_economics_spark_job_closes_effective_intervals(
         columns=_columns("raw_moex_rms_staticparams"),
         rows=static_rows,
     )
-    write_delta_table_rows(
-        table_path=canonical_calendar,
-        columns={
-            "instrument_id": "string",
-            "timeframe": "string",
-            "session_date": "date",
-            "session_open_ts": "timestamp",
-            "session_close_ts": "timestamp",
-            "session_class": "string",
-        },
-        rows=[
-            {
-                "instrument_id": "FUT_BR",
-                "timeframe": "1d",
-                "session_date": "2026-06-16",
-                "session_open_ts": "2026-06-16T07:00:00Z",
-                "session_close_ts": "2026-06-16T21:00:00Z",
-                "session_class": "regular",
-            }
-        ],
-    )
 
     output_dir = tmp_path / "canonical"
     report = run_moex_contract_economics_spark_job(
@@ -1559,7 +1683,8 @@ def test_contract_economics_spark_job_closes_effective_intervals(
 
     assert report["status"] == "PASS"
     assert report["step_price_unavailable_rows"] == 1
-    assert report["missing_economics_rows"] == 0
+    assert report["missing_economics_rows"] == 2
+    assert report["historical_missing_input_counts"]["INITIALMARGIN"] == 2
     assert report["formula_margin_dominates_rows"] == 0
     assert report["historical_missing_input_counts"]["FX"] == 1
     assert report["historical_missing_input_counts"]["MR1"] == 1
@@ -1569,21 +1694,27 @@ def test_contract_economics_spark_job_closes_effective_intervals(
         read_delta_table_rows(output_dir / "canonical_contract_economics.delta", limit=10),
         key=lambda row: str(row["effective_from_ts"]),
     )
-    assert len(rows) == 2
+    assert len(rows) == 3
     assert rows[0]["economics_session_date"] == "2026-06-11"
     assert rows[0]["effective_session_date"] == "2026-06-12"
     assert rows[0]["effective_from_ts"] == "2026-06-12T00:00:00Z"
     assert rows[0]["effective_to_ts"] == "2026-06-13T00:00:00Z"
     assert rows[0]["step_price_rub"] is None
-    assert rows[0]["margin_required_estimate"] == pytest.approx(17_721.61)
-    assert rows[0]["model_quality"] == "official_initial_margin"
-    assert json.loads(str(rows[0]["source_flags_json"]))["effective_session_source"] == (
-        "calendar_gap_fallback"
-    )
+    for row in rows[:2]:
+        assert row["official_initial_margin"] is None
+        assert row["margin_required_estimate"] is None
+        assert row["model_quality"] == "unavailable"
+        assert json.loads(row["source_flags_json"])["effective_session_source"] == (
+            "calendar_gap_fallback"
+        )
     assert rows[1]["economics_session_date"] == "2026-06-12"
     assert rows[1]["effective_session_date"] == "2026-06-13"
     assert rows[1]["effective_from_ts"] == "2026-06-13T00:00:00Z"
-    assert rows[1]["effective_to_ts"] is None
+    assert rows[1]["effective_to_ts"] == "2026-06-17T07:00:00Z"
+    assert rows[2]["effective_from_ts"] == "2026-06-17T07:00:00Z"
+    assert rows[2]["effective_to_ts"] == "2026-06-17T20:50:00.000001Z"
+    assert rows[2]["margin_required_estimate"] == pytest.approx(17_900.00)
+    assert rows[2]["model_quality"] == "official_initial_margin"
 
 
 def test_contract_economics_spark_job_merges_canonical_updates_without_losing_history(
@@ -1593,6 +1724,7 @@ def test_contract_economics_spark_job_merges_canonical_updates_without_losing_hi
     pytest.importorskip("pyspark.sql")
     _configure_windows_spark_runtime(tmp_path, monkeypatch)
 
+    calendar = _session_calendar(tmp_path, "BR", "2026-06-15", "2026-06-16")
     raw_root = tmp_path / "raw"
     raw_paths = _write_single_day_raw_economics_fixture(
         raw_root=raw_root,
@@ -1609,6 +1741,7 @@ def test_contract_economics_spark_job_merges_canonical_updates_without_losing_hi
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=calendar,
         run_id="economics-merge-first",
     )
 
@@ -1626,6 +1759,7 @@ def test_contract_economics_spark_job_merges_canonical_updates_without_losing_hi
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=calendar,
         run_id="economics-merge-second",
     )
 
@@ -1704,6 +1838,7 @@ def test_contract_economics_spark_job_atomically_replaces_obsolete_model_history
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "BR", "2026-06-15"),
         run_id="economics-model-v6-replacement",
     )
 
@@ -1777,6 +1912,7 @@ def test_contract_economics_spark_job_deduplicates_latest_risk_snapshot_before_m
     )
 
     output_dir = tmp_path / "canonical"
+    calendar = _session_calendar(tmp_path, "BR", "2026-06-15")
     for run_id in ("economics-risk-dedupe-first", "economics-risk-dedupe-second"):
         report = run_moex_contract_economics_spark_job(
             raw_contract_specs_path=raw_paths["contracts"],
@@ -1784,6 +1920,7 @@ def test_contract_economics_spark_job_deduplicates_latest_risk_snapshot_before_m
             raw_rms_limits_path=raw_paths["limits"],
             raw_rms_staticparams_path=raw_paths["staticparams"],
             output_dir=output_dir,
+            canonical_session_calendar_path=calendar,
             run_id=run_id,
         )
 
@@ -1873,6 +2010,7 @@ def test_contract_economics_spark_job_uses_latest_prior_risk_snapshot(
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "BR", "2026-06-29"),
         run_id="economics-prior-risk",
     )
 
@@ -1917,6 +2055,7 @@ def test_contract_economics_spark_job_deduplicates_fx_source_before_merge(
     )
 
     output_dir = tmp_path / "canonical"
+    calendar = _session_calendar(tmp_path, "BR", "2026-06-29")
     for run_id in ("economics-fx-dedupe-first", "economics-fx-dedupe-second"):
         report = run_moex_contract_economics_spark_job(
             raw_contract_specs_path=raw_paths["contracts"],
@@ -1924,6 +2063,7 @@ def test_contract_economics_spark_job_deduplicates_fx_source_before_merge(
             raw_rms_limits_path=raw_paths["limits"],
             raw_rms_staticparams_path=raw_paths["staticparams"],
             output_dir=output_dir,
+            canonical_session_calendar_path=calendar,
             run_id=run_id,
         )
 
@@ -1937,6 +2077,40 @@ def test_contract_economics_spark_job_deduplicates_fx_source_before_merge(
         ("2026-06-26", "USD/RUB", "tc"),
     ]
     assert report["row_counts"]["canonical_contract_economics"] == 1
+
+
+def test_closed_calendar_day_stays_closed_with_unrelated_support(tmp_path, monkeypatch):
+    pytest.importorskip("pyspark.sql")
+    _configure_windows_spark_runtime(tmp_path, monkeypatch)
+    calendar = _session_calendar(tmp_path, "BR", "2026-06-19", "2026-06-22")
+    other = _session_calendar(tmp_path / "other", "SI", "2026-06-19", "2026-06-20", "2026-06-22")
+    write_delta_table_rows(
+        table_path=calendar,
+        columns=historical_data_delta_schema_manifest()["canonical_session_calendar"]["columns"],
+        rows=read_delta_table_rows(other, limit=3),
+        mode="append",
+    )
+    spark = _create_spark_session("closed-calendar-day", "local[2]")
+    try:
+        specs = spark.sql(
+            "SELECT * FROM VALUES ('FUT_BR', DATE '2026-06-19'), "
+            "('FUT_BR', DATE '2026-06-20'), ('FUT_SI', DATE '2026-06-20') "
+            "AS days(instrument_id, trade_date)"
+        )
+        fx = spark.sql("SELECT DATE '2026-06-20' AS rate_date, 90D AS rate_to_rub")
+        risk = spark.sql(
+            "SELECT 'OTHER' assetcode, DATE '2026-06-20' AS risk_session_date, 0.1D AS mr1"
+        )
+        for support in (risk.limit(0), risk):
+            rows = _filter_non_session_contract_specs(
+                specs, fx, support, canonical_session_calendar_path=calendar
+            ).collect()
+            assert sorted((r.instrument_id, r.trade_date.isoformat()) for r in rows) == [
+                ("FUT_BR", "2026-06-19"),
+                ("FUT_SI", "2026-06-20"),
+            ]
+    finally:
+        spark.stop()
 
 
 def test_contract_economics_spark_job_ignores_legacy_non_session_contract_dates(
@@ -2070,6 +2244,7 @@ def test_contract_economics_spark_job_zeros_buffer_for_linked_rub_quote(
         raw_rms_limits_path=raw_paths["limits"],
         raw_rms_staticparams_path=raw_paths["staticparams"],
         output_dir=output_dir,
+        canonical_session_calendar_path=_session_calendar(tmp_path, "SI", "2026-06-15"),
         run_id="economics-linked-rub",
     )
 
@@ -2386,6 +2561,9 @@ def test_contract_economics_explicit_calibration_without_later_official_snapshot
         "raw_fx_rates_path": paths["fx"],
         "raw_rms_limits_path": paths["limits"],
         "raw_rms_staticparams_path": paths["staticparams"],
+        "canonical_session_calendar_path": _session_calendar(
+            tmp_path, "BR", "2026-08-17", "2026-10-05", "2026-10-06"
+        ),
         "output_dir": output,
     }
     with pytest.raises(RuntimeError, match="INITIALMARGIN=1"):
@@ -2640,6 +2818,7 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
             contract = {
                 **source_templates["contracts"],
                 "trade_date": day,
+                "fetched_at_utc": day + "T19:01:00Z",
                 "moex_secid": rule.assetcode + "Z6",
                 "assetcode": rule.assetcode,
                 "min_step": rule.min_step,
@@ -2671,6 +2850,7 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
                         "trade_date": day,
                         "assetcode": rule.assetcode,
                         "update_time": day + "T19:00:00Z",
+                        "fetched_at_utc": day + "T19:03:00Z",
                         "source_document_hash": f"{name}-{day}-{rule.assetcode}",
                     }
                 )
@@ -2679,6 +2859,8 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
                 {
                     **source_templates["fx"],
                     "trade_date": day,
+                    "trade_time": "14:00:00" if clearing == "tc" else "19:00:00",
+                    "fetched_at_utc": day + "T19:02:00Z",
                     "clearing_type": clearing,
                     "rate": rate,
                     "source_document_hash": f"fx-{day}-{clearing}",
@@ -2756,7 +2938,14 @@ def test_parameter_full_admission_native_preserves_schema_and_calibration(tmp_pa
                 "session_class": "regular",
             }
             for rule in rules
-            for session in ("2026-07-30", "2026-08-17", "2026-10-06", "2026-10-07")
+            for session in (
+                "2026-07-30",
+                "2026-08-14",
+                "2026-08-17",
+                "2026-10-05",
+                "2026-10-06",
+                "2026-10-07",
+            )
         ],
     )
     output = tmp_path / "canonical"

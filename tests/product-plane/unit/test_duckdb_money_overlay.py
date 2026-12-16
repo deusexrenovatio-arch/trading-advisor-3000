@@ -108,15 +108,19 @@ def test_late_contract_cannot_change_rank_or_margin(db):
 
 
 @pytest.mark.parametrize("with_successor", [True, False])
-def test_last_calibration_stops_at_session_boundary(db, with_successor):
+@pytest.mark.parametrize("contract_id", ["near", "target"])
+def test_margin_stops_at_session_boundary(db, with_successor, contract_id):
     target(db)
-    db.execute("""
+    db.execute(
+        """
         SET VARIABLE model='test';
         CREATE TEMP TABLE combined AS
         SELECT *, trade_date economics_session_date,
          'mc' clearing_type, NULL::TIMESTAMPTZ AS effective_to_ts, 'test' AS model_version
-         FROM valued WHERE contract_id='target';
-    """)
+         FROM valued WHERE contract_id=?;
+    """,
+        [contract_id],
+    )
     end = "2026-12-10 20:50:00.000001+00"
     if with_successor:
         end = "2026-12-11 04:00:00+00"
@@ -135,3 +139,84 @@ def test_old_economics_cannot_be_carried_into_v7(db):
         CREATE TEMP TABLE combined AS SELECT 'v6' model_version;""")
     with pytest.raises(duckdb.Error, match="migration required"):
         db.execute(overlay["FINAL_ROWS"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE calendar SET open_ts=NULL",
+        "UPDATE calendar SET close_ts=NULL",
+        "UPDATE calendar SET close_ts=open_ts",
+        "UPDATE linked SET effective_from_ts=effective_from_ts-interval 1 hour",
+        "UPDATE linked SET effective_session_source='calendar_gap_fallback'",
+    ],
+)
+def test_official_margin_requires_an_observed_session_window(db, change):
+    db.execute(change)
+    db.execute(VALUES)
+    assert db.execute("""
+        SELECT contract_id,official_initial_margin,margin_required_no_buffer,model_quality
+        FROM valued ORDER BY contract_id
+    """).fetchall() == [(key, None, None, "unavailable") for key in ("far", "near", "target")]
+
+
+def test_official_margin_does_not_depend_on_risk_publication(db):
+    db.execute("UPDATE linked SET available_ts=NULL")
+    db.execute(VALUES)
+    assert db.execute("""
+        SELECT contract_id,margin_required_no_buffer FROM valued ORDER BY contract_id
+    """).fetchall() == [("far", 300), ("near", 100), ("target", None)]
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_fx_revision_cannot_reprice_a_past_session(db, conflict):
+    db.execute(
+        """
+        INSERT INTO rates.raw_moex_indicative_fx_rates
+        SELECT * REPLACE (fetched_at_utc + ? * INTERVAL 1 DAY AS fetched_at_utc,
+                          99.0 AS rate, 'revision' AS source_document_hash)
+        FROM rates.raw_moex_indicative_fx_rates
+    """,
+        [0 if conflict else 2],
+    )
+    db.execute("UPDATE linked SET fx_rate_to_rub=99, fx_hash='revision'")
+    if conflict:
+        with pytest.raises(duckdb.Error, match="ambiguous"):
+            target(db)
+    else:
+        assert target(db) == (0.838, 0.01, 1, 100, "calibrated_nearest_rank")
+        assert db.execute("SELECT DISTINCT fx_hash,fx_rate_to_rub FROM valued").fetchall() == [
+            ("fx", 83.7995)
+        ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "fetched_at_utc=NULL",
+        "fetched_at_utc=trade_date::TIMESTAMPTZ",
+        "trade_time=NULL",
+        "trade_time='unknown'",
+    ],
+)
+def test_fixing_requires_a_proven_clock(db, change):
+    db.execute(f"UPDATE rates.raw_moex_indicative_fx_rates SET {change}")
+    with pytest.raises(duckdb.Error, match="invalid or ambiguous tick"):
+        target(db)
+
+
+def test_replaced_raw_fixing_cannot_fund_or_mark_a_position(db):
+    db.execute("""
+        UPDATE rates.raw_moex_indicative_fx_rates SET
+            rate=99, source_document_hash='revision', fetched_at_utc=fetched_at_utc+interval 3 day;
+        UPDATE linked SET fx_hash='revision', fx_rate_to_rub=99;
+    """)
+    db.execute(VALUES)
+    assert db.execute("""
+        SELECT count(*) FROM valued WHERE (flags::JSON->>'fx_capture_ts')::TIMESTAMPTZ
+           > effective_from_ts AND maturity_rank IS NOT NULL
+    """).fetchone() == (3,)
+
+    assert db.execute(
+        "SELECT DISTINCT margin_required_no_buffer,model_quality FROM valued"
+    ).fetchall() == [(None, "unavailable")]
