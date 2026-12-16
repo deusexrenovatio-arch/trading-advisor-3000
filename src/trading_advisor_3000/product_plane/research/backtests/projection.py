@@ -27,8 +27,9 @@ from trading_advisor_3000.product_plane.research.strategies import (
 from .engine import BacktestEngineConfig, project_family_candidate, strategy_spec_to_search_spec
 from .evaluation import build_strategy_evaluation_profiles
 from .input_requirements import loader_columns_for_search_specs
+from .money import MONEY_MODEL_VERSION
 from .ranking import DEFAULT_RANKING_POLICY_ID
-from .results import results_store_contract, write_stage6_artifacts
+from .results import require_current_money, results_store_contract, write_stage6_artifacts
 
 
 def _stable_hash(text: str) -> str:
@@ -104,6 +105,7 @@ def project_runtime_candidates(
     if not ranking_rows:
         raise ValueError("projection requires accepted Optuna trial rows or ranking rows")
 
+    require_current_money(ranking_rows)
     selected_rows = _select_rows(ranking_rows, request=request)
     projected_rows: list[dict[str, object]] = []
     contracts: list[dict[str, object]] = []
@@ -268,20 +270,20 @@ def _optimizer_selection_rows(
     if not studies or not trials or not runs:
         return []
 
+    require_current_money(runs)
+    require_current_money(_coerce_json(row.get("study_config_json")) for row in studies)
     studies_by_id = {
         str(row.get("optimizer_study_id", "")): row
         for row in studies
         if row.get("optimizer_study_id")
     }
     runs_by_campaign_param: dict[tuple[str, str], list[dict[str, object]]] = {}
-    runs_by_param: dict[str, list[dict[str, object]]] = {}
     for row in runs:
         param_hash = str(row.get("param_hash", row.get("params_hash", "")))
         campaign_run_id = str(row.get("campaign_run_id", ""))
         if not param_hash:
             continue
         runs_by_campaign_param.setdefault((campaign_run_id, param_hash), []).append(row)
-        runs_by_param.setdefault(param_hash, []).append(row)
 
     selected_rows: list[dict[str, object]] = []
     for trial in trials:
@@ -293,12 +295,13 @@ def _optimizer_selection_rows(
         study = studies_by_id.get(str(trial.get("optimizer_study_id", "")), {})
         campaign_run_id = str(study.get("campaign_run_id", ""))
         param_hash = str(trial.get("param_hash", ""))
-        matching_runs = runs_by_campaign_param.get(
-            (campaign_run_id, param_hash), runs_by_param.get(param_hash, [])
-        )
+        if not study or not campaign_run_id:
+            raise ValueError("unbound optimizer study")
+        matching_runs = runs_by_campaign_param.get((campaign_run_id, param_hash), [])
         if not matching_runs:
             continue
         components = _coerce_json(trial.get("objective_components_json", {}))
+        require_current_money([components])
         study_config = _coerce_json(study.get("study_config_json", {}))
         ranking_policy = _coerce_json(study_config.get("ranking_policy", {}))
         policy_id = str(ranking_policy.get("policy_id", DEFAULT_RANKING_POLICY_ID))
@@ -340,6 +343,7 @@ def _optimizer_selection_rows(
             selected_rows.append(
                 {
                     "ranking_id": ranking_id,
+                    "money_model_version": MONEY_MODEL_VERSION,
                     "ranking_policy_id": policy_id,
                     "campaign_run_id": campaign_run_id
                     or str(representative.get("campaign_run_id", "")),

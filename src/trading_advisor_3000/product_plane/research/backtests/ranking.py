@@ -21,7 +21,13 @@ from trading_advisor_3000.product_plane.research.strategies import (
 )
 
 from .evaluation import build_strategy_evaluation_profiles
-from .results import backtest_store_contract, results_store_contract, write_stage6_artifacts
+from .money import MONEY_MODEL_VERSION
+from .results import (
+    backtest_store_contract,
+    require_current_money,
+    results_store_contract,
+    write_stage6_artifacts,
+)
 
 DEFAULT_RANKING_POLICY_ID = "research_screen_strict_v1"
 DEFAULT_RANKING_METRIC_ORDER = ("sharpe", "profit_factor", "max_drawdown", "total_return")
@@ -90,6 +96,9 @@ def _score_metric(metric_name: str, value: float, *, drawdown_cap: float) -> flo
     if metric_name in {"sharpe", "sortino", "calmar"}:
         return _clip_unit((value + 0.5) / 2.5)
     if metric_name == "profit_factor":
+        # No losses means an undefined ratio. Award no points for an unobserved ratio.
+        if math.isnan(value):
+            return 0.0
         return _clip_unit((value - 0.8) / 1.2)
     if metric_name == "win_rate":
         return _clip_unit((value - 0.4) / 0.3)
@@ -118,24 +127,41 @@ def _trade_stress(
 ) -> tuple[float, float]:
     if not rows:
         return 0.0, 0.0
-    gross_pnl = sum(float(row.get("net_pnl", 0.0) or 0.0) for row in rows)
-    extra_cost = sum(
-        (
-            (
-                abs(float(row.get("entry_price", 0.0) or 0.0))
-                + abs(float(row.get("exit_price", 0.0) or 0.0))
-            )
-            * abs(float(row.get("qty", 0.0) or 0.0))
-            * (extra_slippage_bps / 10_000.0)
-        )
-        for row in rows
-    )
-    stressed_pnl = gross_pnl - extra_cost
-    if gross_pnl <= 0.0:
+    if not math.isfinite(extra_slippage_bps) or extra_slippage_bps < 0:
+        raise ValueError("invalid stress slippage")
+    net_pnl = 0.0
+    turnover_rub = 0.0
+    for row in rows:
+        status = str(row["status"]).lower()
+        qty = float(row["qty"])
+        pnl = float(row["net_pnl"])
+        if (
+            status not in {"open", "closed"}
+            or not qty.is_integer()
+            or qty <= 0
+            or not math.isfinite(pnl)
+        ):
+            raise ValueError("invalid money trade")
+        net_pnl += pnl
+        sides = [("entry_price", "")]
+        if status == "closed":
+            sides.append(("exit_price", "exit_"))
+        for price_key, prefix in sides:
+            price = float(row[price_key])
+            step = float(row[prefix + "tick_size"])
+            value = float(row[prefix + "tick_value"])
+            if not math.isfinite(price) or not all(
+                math.isfinite(x) and x > 0 for x in (value, step)
+            ):
+                raise ValueError("invalid stress economics")
+            turnover_rub += abs(price) * qty * value / step
+    extra_cost = turnover_rub * extra_slippage_bps / 10_000.0
+    stressed_pnl = net_pnl - extra_cost
+    if net_pnl <= 0.0:
         return stressed_pnl, 0.0
     if stressed_pnl > 0.0:
         return stressed_pnl, 1.0
-    return stressed_pnl, _clip_unit(gross_pnl / max(gross_pnl + extra_cost, 1e-9))
+    return stressed_pnl, _clip_unit(net_pnl / max(net_pnl + extra_cost, 1e-9))
 
 
 def _policy_failure_reasons(
@@ -251,6 +277,8 @@ def score_optimizer_trial(
     parameter_stability_score: float | None = None,
 ) -> dict[str, object]:
     resolved_policy = policy or default_ranking_policy()
+    require_current_money(param_rows)
+    require_current_money(trade_rows)
     if not param_rows:
         constraint_values = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
         return {
@@ -264,18 +292,45 @@ def score_optimizer_trial(
             "selection_owner": "optuna.study",
         }
 
-    net_pnls = [float(row.get("net_pnl", 0.0) or 0.0) for row in param_rows]
-    total_returns = [value / 100.0 for value in net_pnls]
-    trade_counts = [int(float(row.get("trade_count", 0) or 0)) for row in param_rows]
+    def metrics(rows: list[dict[str, object]], name: str) -> list[float]:
+        try:
+            values = [float(row[name]) for row in rows]  # type: ignore[arg-type]
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"missing ledger metric {name}") from exc
+        if not all(map(math.isfinite, values)):
+            raise ValueError(f"invalid ledger metric {name}")
+        return values
+
+    net_pnls = metrics(param_rows, "net_pnl")
+    total_returns = metrics(param_rows, "total_return")
+    annualized = metrics(param_rows, "annualized_return")
+    counts = metrics(param_rows, "trade_count")
+    if any(n < 0 or not n.is_integer() for n in counts) or sum(counts) != len(trade_rows):
+        raise ValueError("incomplete trade ledger")
+    trade_counts = [int(n) for n in counts]
     fold_count = len(param_rows)
-    drawdowns = [abs(float(row.get("max_drawdown", 0.0) or 0.0)) for row in param_rows]
-    profit_factors = [float(row.get("profit_factor", 0.0) or 0.0) for row in param_rows]
-    win_rates = [float(row.get("win_rate", 0.0) or 0.0) for row in param_rows]
-    avg_trades = [float(row.get("avg_trade", 0.0) or 0.0) for row in param_rows]
-    turnovers = [float(row.get("turnover", 0.0) or 0.0) for row in param_rows]
-    fees_paid = [float(row.get("fees_paid", 0.0) or 0.0) for row in param_rows]
-    slippage_paid = [float(row.get("slippage_paid", 0.0) or 0.0) for row in param_rows]
-    trade_count_total = int(sum(trade_counts))
+    drawdowns = [abs(v) for v in metrics(param_rows, "max_drawdown")]
+    profit_factors = metrics(
+        [row for row in param_rows if pd.notna(row["profit_factor"])], "profit_factor"
+    )
+    win_rates = metrics(param_rows, "win_rate")
+    avg_trades = metrics(param_rows, "avg_trade")
+    turnovers = metrics(param_rows, "turnover")
+    fees_paid = metrics(param_rows, "fees_paid")
+    slippage_paid = metrics(param_rows, "slippage_paid")
+    trade_count_total = len(trade_rows)
+    gross_pnl_total = math.fsum(metrics(trade_rows, "gross_pnl"))
+    trade_net_pnl_total = math.fsum(metrics(trade_rows, "net_pnl"))
+    trade_commission_total = math.fsum(metrics(trade_rows, "commission"))
+    trade_slippage = math.fsum(metrics(trade_rows, "slippage"))
+    for reported, observed in (
+        (math.fsum(net_pnls), trade_net_pnl_total),
+        (math.fsum(fees_paid), trade_commission_total),
+        (math.fsum(slippage_paid), trade_slippage),
+        (gross_pnl_total - trade_commission_total - trade_slippage, trade_net_pnl_total),
+    ):
+        if not math.isclose(reported, observed, abs_tol=1e-7, rel_tol=1e-12):
+            raise ValueError("optimizer metrics disagree with the trade ledger")
     trade_count_min_fold = int(min(trade_counts)) if trade_counts else 0
     mean_total_return = mean(total_returns) if total_returns else 0.0
     mean_net_pnl = mean(net_pnls) if net_pnls else 0.0
@@ -290,11 +345,11 @@ def score_optimizer_trial(
     max_drawdown = max(drawdowns) if drawdowns else 0.0
     metric_lookup = {
         "total_return": float(mean_total_return),
-        "annualized_return": float(mean_total_return),
+        "annualized_return": float(mean(annualized)),
         "sharpe": float(mean(float(row.get("sharpe", 0.0) or 0.0) for row in param_rows)),
         "sortino": float(mean(float(row.get("sortino", 0.0) or 0.0) for row in param_rows)),
         "calmar": float(mean(float(row.get("calmar", 0.0) or 0.0) for row in param_rows)),
-        "profit_factor": float(mean(profit_factors)) if profit_factors else 0.0,
+        "profit_factor": float(mean(profit_factors)) if profit_factors else math.nan,
         "win_rate": float(mean(win_rates)) if win_rates else 0.0,
         "max_drawdown": float(max_drawdown),
     }
@@ -315,11 +370,6 @@ def score_optimizer_trial(
         + (0.20 * stability_score)
         + (0.15 * slippage_score)
         + (0.15 * preferred_metric_score)
-    )
-    gross_pnl_total = float(sum(float(row.get("gross_pnl", 0.0) or 0.0) for row in trade_rows))
-    trade_net_pnl_total = float(sum(float(row.get("net_pnl", 0.0) or 0.0) for row in trade_rows))
-    trade_commission_total = float(
-        sum(float(row.get("commission", 0.0) or 0.0) for row in trade_rows)
     )
     min_fold_trades = max(1, min(resolved_policy.min_trade_count_per_fold, trade_count_total))
     constraint_values = (
@@ -343,6 +393,7 @@ def score_optimizer_trial(
         )
     constraints_passed = all(value <= 0.0 for value in constraint_values)
     return {
+        "money_model_version": MONEY_MODEL_VERSION,
         "value": float(score_total),
         "constraints_passed": constraints_passed,
         "constraint_names": OPTUNA_TRIAL_CONSTRAINT_NAMES,
@@ -363,9 +414,9 @@ def score_optimizer_trial(
         "total_return_min": float(min(total_returns)) if total_returns else 0.0,
         "total_return_max": float(max(total_returns)) if total_returns else 0.0,
         "total_return_std": float(total_return_std),
-        "profit_factor_mean": float(mean(profit_factors)) if profit_factors else 0.0,
-        "profit_factor_min": float(min(profit_factors)) if profit_factors else 0.0,
-        "profit_factor_max": float(max(profit_factors)) if profit_factors else 0.0,
+        "profit_factor_mean": float(mean(profit_factors)) if profit_factors else None,
+        "profit_factor_min": float(min(profit_factors)) if profit_factors else None,
+        "profit_factor_max": float(max(profit_factors)) if profit_factors else None,
         "win_rate_mean": float(mean(win_rates)) if win_rates else 0.0,
         "avg_trade_mean": float(mean(avg_trades)) if avg_trades else 0.0,
         "turnover_mean": float(mean(turnovers)) if turnovers else 0.0,
@@ -517,6 +568,8 @@ def rank_backtest_results(
     if not run_rows or not stat_rows:
         raise ValueError("ranking requires backtest run rows and strategy stat rows")
 
+    for records in (run_rows, stat_rows, trade_rows):
+        require_current_money(records)
     run_frame = pd.DataFrame(run_rows)
     stat_frame = pd.DataFrame(stat_rows)
     confirmation_frame = _confirmation_stat_frame(stat_frame)
@@ -550,6 +603,35 @@ def rank_backtest_results(
     trades_by_run: dict[tuple[str, ...], list[dict[str, object]]] = {}
     for row in trade_rows:
         trades_by_run.setdefault(_run_identity(row), []).append(row)
+
+    # Include confirmation folds, even though their returns stay blind to search.
+    for stat in stat_rows:
+        ledger = trades_by_run.get(_run_identity(stat), [])
+        if len(ledger) != stat["trade_count"] or len({t["trade_id"] for t in ledger}) != len(
+            ledger
+        ):
+            raise ValueError("incomplete or duplicated trade ledger")
+        try:
+
+            def cash_sum(key: str) -> float:
+                return math.fsum(float(t[key]) for t in ledger)
+
+            net = cash_sum("net_pnl")
+            fees, slip = cash_sum("commission"), cash_sum("slippage")
+            checks = [
+                (cash_sum("gross_pnl") - fees - slip, net),
+                (fees, float(stat["commission_total"])),
+                (slip, float(stat["slippage_total"])),
+            ]
+            if "avg_trade" in stat:
+                checks.append((float(stat["avg_trade"]) * len(ledger), net))
+            if not all(
+                math.isfinite(a) and math.isclose(a, b, abs_tol=1e-7, rel_tol=1e-12)
+                for a, b in checks
+            ):
+                raise ValueError("unbalanced cash")
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("ranking metrics disagree with the trade ledger") from exc
 
     grouped_rows: list[dict[str, object]] = []
     group_columns = [
@@ -603,7 +685,7 @@ def rank_backtest_results(
             "sharpe": float(group["sharpe"].mean()),
             "sortino": float(group["sortino"].mean()),
             "calmar": float(group["calmar"].mean()),
-            "profit_factor": float(group["profit_factor"].mean()),
+            "profit_factor": float(group["profit_factor"].dropna().astype(float).mean()),
             "win_rate": float(group["win_rate"].mean()),
             "max_drawdown": float(group["max_drawdown"].max()),
         }
@@ -645,6 +727,7 @@ def rank_backtest_results(
         grouped_rows.append(
             {
                 "ranking_id": "",
+                "money_model_version": MONEY_MODEL_VERSION,
                 "campaign_run_id": str(first["campaign_run_id"]),
                 "backtest_run_id": representative_run_id,
                 "strategy_instance_id": str(first["strategy_instance_id"]),
@@ -925,6 +1008,7 @@ def _assign_partition_ranks(rows: list[dict[str, object]]) -> None:
             row["ranking_id"] = "RANK-" + _stable_hash(
                 "|".join(
                     (
+                        MONEY_MODEL_VERSION,
                         str(row["campaign_run_id"]),
                         str(row["strategy_instance_id"]),
                         str(row["contract_id"]),

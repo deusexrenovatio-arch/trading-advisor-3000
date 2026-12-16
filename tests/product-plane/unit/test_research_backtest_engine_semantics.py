@@ -33,13 +33,16 @@ from trading_advisor_3000.product_plane.research.strategies.spec import (
 def _frame(rows: list[dict[str, object]]) -> pd.DataFrame:
     frame = pd.DataFrame(rows)
     money_defaults: dict[str, object] = {
+        "execution_min_step": 0.1,
+        "execution_fx_rate_to_rub": 10.0,
+        "execution_last_settle_price": 99.0,
         "execution_step_price_rub": 10.0,
         "execution_lot_volume": 10.0,
         "execution_tick_value_currency": 1.0,
         "execution_margin_required_estimate": 10_000.0,
         "execution_margin_buffer_pct": 0.01,
         "economics_effective_from_ts": "2026-03-16T00:00:00Z",
-        "economics_model_version": "unit-economics-v1",
+        "economics_model_version": "moex_contract_economics_v7",
     }
     for column, value in money_defaults.items():
         if column not in frame.columns:
@@ -564,8 +567,6 @@ def test_money_ledger_sizes_before_vectorbt_and_collects_ledger_pnl() -> None:
     ]
     config = BacktestEngineConfig(
         initial_cash=100_000.0,
-        fees_bps=50.0,
-        slippage_bps=50.0,
         commission_per_contract=2.0,
         slippage_ticks=1.0,
         max_contracts=2,
@@ -604,13 +605,13 @@ def test_money_ledger_sizes_before_vectorbt_and_collects_ledger_pnl() -> None:
     assert not surface.money_rejection_events
     assert float(portfolio.orders.records["fees"].sum()) == 0.0
     assert collected["trade_rows"]
-    assert collected["trade_rows"][0]["money_source"].endswith("canonical_contract_economics.delta")
+    assert collected["trade_rows"][0]["money_source"].endswith("canonical_contract_economics")
     assert collected["trade_rows"][0]["commission"] > 0.0
     assert collected["trade_rows"][0]["slippage"] > 0.0
     assert collected["param_result_rows"][0]["net_pnl"] == pytest.approx(
         sum(float(row["net_pnl"]) for row in collected["trade_rows"])
     )
-    assert collected["param_result_rows"][0]["money_model_version"] == "futures_trade_ledger.v1"
+    assert collected["param_result_rows"][0]["money_model_version"] == "futures_trade_ledger.v2"
 
 
 def test_trend_search_spec_declares_mtf_input_contract_without_mtf_indicator_inputs() -> None:
@@ -894,6 +895,10 @@ def test_optuna_family_search_records_delta_first_optimizer_provenance() -> None
     )
     assert report["optimizer_study_rows"][0]["study_config_json"]["ask_tell_batch_count"] == 2
     assert report["optimizer_study_rows"][0]["study_config_json"]["ask_tell_batch_size"] == 2
+    assert (
+        report["optimizer_study_rows"][0]["study_config_json"]["money_model_version"]
+        == "futures_trade_ledger.v2"
+    )
     diagnostics = report["optimizer_study_rows"][0]["study_config_json"][
         "parameter_space_diagnostics"
     ]
@@ -1172,3 +1177,297 @@ def test_missing_native_clock_input_fails_without_mtf_fallback() -> None:
     assert report["gate_rows"][0]["gate_name"] == "indicator_plan_valid"
     assert report["gate_rows"][0]["failure_code"] == "MISSING_CLOCK_INPUT"
     assert "trigger:1h" in report["gate_rows"][0]["failure_reason"]
+
+
+def _roll_report(
+    new: float,
+    *,
+    side: int = 1,
+    old: float = 100.0,
+    scheduled: bool = True,
+    old_volume: int = 30,
+    boundary_entry: bool = False,
+    raw_signal: bool = False,
+    old_only: bool = False,
+    flat: bool = False,
+    margin: float = 100.0,
+    timed: bool = False,
+    held_high: float | None = None,
+    missing_exit: bool = False,
+    bps: bool = False,
+    native_contract: bool = False,
+    omit: str | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    from dataclasses import replace
+
+    # Decisions at 0, 3, 4 and 6. With a one-bar delay the old signal
+    # would close after the switch unless the pre-announced exit takes precedence.
+    fast = [side, side, side, 0, side, side, 0, 0]
+    if boundary_entry:
+        fast = [0, 0, side, 0, side, side, 0, 0]
+    frame = pd.DataFrame(
+        {
+            "ts": pd.date_range("2026-03-16 10:00", periods=8, freq="15min", tz="UTC"),
+            "close": [100, 100, 105, 105, 105, 105, 108, 108],
+            "execution_close": [old, old, old + 5, new, new, new, new + 3, new + 3],
+            "ema_20": [100 + offset for offset in fast],
+            "ema_50": 100,
+            "atr_14": 25,
+            "active_contract_id": ["OLD"] * 3 + ["NEW"] * 5,
+            "roll_epoch": [0] * 3 + [1] * 5,
+            "execution_roll_exit": [False, False, scheduled] + [False] * 5,
+            "is_roll_bar": [False] * 3 + [True] + [False] * 4,
+            "bar_usage_flags": [127] * 3 + [133] + [127] * 4,
+            "volume": [30, 30, old_volume] + [30] * 5,
+            "execution_min_step": 1.0,
+            "execution_step_price_rub": 1.0,
+            "execution_lot_volume": 1.0,
+            "execution_tick_value_currency": 1.0,
+            "execution_fx_rate_to_rub": 1.0,
+            "execution_last_settle_price": 99.0,
+            "execution_margin_required_estimate": margin,
+            "economics_effective_from_ts": "2026-03-16T00:00:00Z",
+            "economics_model_version": "moex_contract_economics_v7",
+        }
+    ).set_index("ts", drop=False)
+    if flat:
+        frame["execution_close"] = [old] * 3 + [new] * 5
+    if timed:
+        frame["bar_end_ts"] = frame.index + pd.Timedelta(minutes=15)
+        frame["session_close_ts"] = [pd.Timestamp("2026-03-16T10:40:00Z")] * 3 + [pd.NaT] * 5
+    if missing_exit:
+        frame["ema_20"] = [101, 100, 100, 100, 100, 100, 100, 100]
+        frame["volume"] = [30, 30, 0, 30, 30, 30, 30, 30]
+        frame["active_contract_id"] = "OLD"
+        frame["roll_epoch"] = 0
+        frame["is_roll_bar"] = False
+        frame["execution_roll_exit"] = False
+    if held_high is not None:
+        frame["ema_20"] = 101
+        frame["adx_14"] = 30
+        frame["close_slope_20"] = 0.1
+        for period in (20, 55):
+            frame[f"donchian_high_{period}"] = [held_high] * 4 + [2952.1] * 4
+            frame[f"donchian_low_{period}"] = 2800.0
+            frame[f"distance_to_donchian_high_{period}_atr"] = -0.3
+            frame[f"distance_to_donchian_low_{period}_atr"] = 2.0
+    if old_only:
+        frame = frame.iloc[:3].copy()
+    if omit:
+        frame = frame.drop(columns=[omit])
+    if raw_signal:
+        frame["close"] = frame["execution_close"]
+    bundle = build_input_bundle(
+        [
+            ResearchSeriesFrame("RIM6", "FUT", "15m", frame)
+            if native_contract
+            else ResearchSeriesFrame("CF", "FUT", "15m", frame, series_mode="continuous_front")
+        ],
+        dataset_version="d",
+        indicator_set_version="i",
+        derived_indicator_set_version="r",
+        clock_profile="short_swing_1h_v1",
+    )
+    spec = replace(
+        _trend_search_spec(),
+        signal_surface_key=(
+            "vbt_surface.ma_cross"
+            if held_high is None
+            else "vbt_surface.channel_breakout_continuation_v1"
+        ),
+        required_materialized_indicators=("ema_20", "ema_50", "atr_14"),
+        required_materialized_derived=(),
+    )
+    config = BacktestEngineConfig(
+        initial_cash=1000.0,
+        max_contracts=1,
+        risk_per_trade_pct=0.1,
+        fees_bps=10.0 if bps else 0.0,
+        slippage_bps=5.0 if bps else 0.0,
+        commission_per_contract=0.0 if bps else 2.0,
+        slippage_ticks=0.0 if bps else 1.0,
+    )
+    surface = build_signal_surface(
+        bundle=bundle,
+        spec=spec,
+        param_rows=[{"fast_window": 20, "slow_window": 50}],
+        search_run_id="roll",
+        config=config,
+    )
+    portfolio = run_surface_portfolio(bundle=bundle, surface=surface, config=config)
+    return collect_surface_rows(
+        portfolio=portfolio,
+        bundle=bundle,
+        surface=surface,
+        spec=spec,
+        config=config,
+        param_lookup=surface.parameter_index.to_dict("index"),
+        backtest_batch_id="b",
+        campaign_run_id="c",
+        strategy_space_id="s",
+        dataset_version="d",
+        indicator_set_version="i",
+        derived_indicator_set_version="r",
+        window_id="full",
+    )
+
+
+@pytest.mark.parametrize("new", [120.0, 60.0])
+@pytest.mark.parametrize("side", [1, -1])
+def test_roll_uses_native_legs_and_four_paid_sides(new: float, side: int) -> None:
+    result = _roll_report(new, side=side)
+    trades = result["trade_rows"]
+    assert sum(t["gross_pnl"] for t in trades) == side * 8
+    assert [(t["entry_price"], t["exit_price"]) for t in trades] == [(100, 105), (new, new + 3)]
+    orders = result["order_rows"]
+    assert [o["active_contract_id"] for o in orders] == ["OLD", "OLD", "NEW", "NEW"]
+    assert sum(o["commission"] for o in orders) == sum(t["commission"] for t in trades) == 8
+    assert sum(o["slippage"] for o in orders) == sum(t["slippage"] for t in trades) == 4
+    assert result["param_result_rows"][0]["net_pnl"] == side * 8 - 12
+    assert result["param_result_rows"][0]["total_return"] == (side * 8 - 12) / 1000
+    assert (
+        result["param_result_rows"][0]["annualized_return"]
+        == result["stat_rows"][0]["annualized_return"]
+    )
+    assert result["drawdown_rows"][-1]["equity"] == 1000 + side * 8 - 12
+    assert result["stat_rows"][0]["max_drawdown"] == (12 - side * 8) / 1000
+    assert result["stat_rows"][0]["avg_holding_bars"] == 1.5
+    assert result["param_result_rows"][0]["avg_holding_minutes"] == 22.5
+    assert result["stat_rows"][0]["exposure"] == (100 + new + new + 3) / 8000
+    assert trades[1]["stop_ref"] == pytest.approx(new - side * 25)
+    assert trades[1]["target_ref"] == pytest.approx(new + side * 50)
+
+
+def test_roll_does_not_execute_entries_on_the_risk_only_boundary() -> None:
+    result = _roll_report(120, boundary_entry=True)
+    orders = result["order_rows"]
+    rejected = [g for g in result["gate_rows"] if g["gate_name"] == "money_entry"]
+    assert [g["failure_code"] for g in rejected] == ["BAR_ENTRY_BLOCKED"]
+    assert [o["price"] for o in orders] == [120, 123]
+    assert not any(o["is_roll_bar"] for o in orders)
+
+
+@pytest.mark.parametrize("raw_signal", [True, False])
+def test_roll_preserves_whole_margin_sized_contracts_even_when_quote_exceeds_cash(
+    raw_signal: bool,
+) -> None:
+    result = _roll_report(200_020, old=200_000, raw_signal=raw_signal)
+    assert [o["qty"] for o in result["order_rows"]] == [1, 1, 1, 1]
+    assert result["param_result_rows"][0]["net_pnl"] == -4
+
+
+@pytest.mark.parametrize("options", [{"scheduled": False}, {"old_volume": 0}])
+def test_roll_refuses_unpriced_contract_transition(options) -> None:
+    from trading_advisor_3000.product_plane.research.backtests.money import MoneyModelError
+
+    with pytest.raises(MoneyModelError) as error:
+        _roll_report(120, **options)
+    assert error.value.failure_code == "MONEY_CROSS_CONTRACT_TRADE"
+
+
+def test_roll_preserves_preannounced_exit_without_any_new_quotes() -> None:
+    prefix = _roll_report(0, old_only=True)
+    assert prefix["trade_rows"][0]["status"] == "closed"
+    # Vectorbt's automatic quote cash allocation must not affect prior orders.
+    full = _roll_report(200_000)
+    assert prefix["trade_rows"] == full["trade_rows"][:1]
+    assert prefix["order_rows"] == full["order_rows"][:2]
+
+
+def test_roll_ratios_use_net_ruble_returns_including_costs() -> None:
+    from math import sqrt
+    from statistics import mean, stdev
+
+    # Both legs are flat. Charges are 2 * (2 RUB + 1 tick) at each exit.
+    report = _roll_report(40, flat=True)
+    returns = [0, 0, -6 / 1000, 0, 0, 0, 0, -6 / 994]
+    expected = mean(returns) / stdev(returns) * sqrt(365 * 24 * 4)
+    assert [t["gross_pnl"] for t in report["trade_rows"]] == [0, 0]
+    assert report["stat_rows"][0]["sharpe"] == pytest.approx(expected)
+    assert report["param_result_rows"][0]["sharpe"] == pytest.approx(expected)
+
+
+def test_roll_rejections_retain_instrument_time_and_reason() -> None:
+    report = _roll_report(120, margin=1001)
+    assert not report["order_rows"]
+    rejected = [g for g in report["gate_rows"] if g["gate_name"] == "money_entry"]
+    assert [g["failure_code"] for g in rejected] == ["MONEY_SIZE_REJECTED"] * 2
+    assert [g["metric_snapshot_json"]["ts"] for g in rejected] == [
+        "2026-03-16T10:15:00Z",
+        "2026-03-16T11:15:00Z",
+    ]
+    assert all(g["metric_snapshot_json"]["instrument_id"] == "FUT" for g in rejected)
+
+
+@pytest.mark.parametrize(
+    "column", ["execution_close", "active_contract_id", "volume", "bar_usage_flags"]
+)
+def test_roll_cannot_substitute_signal_prices_or_assume_an_executable_bar(column: str) -> None:
+    from trading_advisor_3000.product_plane.research.backtests.money import MoneyModelError
+
+    with pytest.raises(MoneyModelError, match=column):
+        _roll_report(120, omit=column)
+
+
+def test_roll_uses_actual_close_and_truncated_session_for_fills() -> None:
+    report = _roll_report(120, timed=True)
+    trade = report["trade_rows"][0]
+    assert trade["entry_ts"] == report["order_rows"][0]["ts"] == "2026-03-16T10:30:00Z"
+    assert trade["exit_ts"] == report["order_rows"][1]["ts"] == "2026-03-16T10:40:00Z"
+    assert report["param_result_rows"][0]["avg_holding_minutes"] == 20.0
+
+
+def test_roll_held_donchian_cannot_seed_a_delayed_entry() -> None:
+    # FUT_MXI, 17 March 2026 15m. The published 2861.2 high was held in
+    # old space. 2946.35 clears it only before translating by +90.90.
+    # Other filters deliberately pass to isolate this predicate.
+    report = _roll_report(2946.35, old=2850.45, raw_signal=True, held_high=2861.2)
+    assert not report["order_rows"]
+    rejected = [g for g in report["gate_rows"] if g["gate_name"] == "money_entry"]
+    assert [g["failure_code"] for g in rejected] == ["BAR_ENTRY_BLOCKED"]
+
+
+def test_roll_zero_volume_never_silently_discards_an_exit() -> None:
+    from trading_advisor_3000.product_plane.research.backtests.money import MoneyModelError
+
+    with pytest.raises(MoneyModelError) as error:
+        _roll_report(120, missing_exit=True)
+    assert error.value.failure_code == "MONEY_UNAVAILABLE_EXIT"
+
+
+def test_roll_basis_points_apply_once_to_each_actual_native_side() -> None:
+    result = _roll_report(120, bps=True)
+    # The four native fills have a total notional of 448 RUB (100 + 105 + 120 + 123).
+    for table in ("order_rows", "trade_rows"):
+        assert sum(o["commission"] for o in result[table]) == pytest.approx(0.448)
+        assert sum(o["slippage"] for o in result[table]) == pytest.approx(0.224)
+    row = result["param_result_rows"][0]
+    assert row["net_pnl"] == pytest.approx(8 - 0.448 - 0.224)
+    assert row["profit_factor"] is None
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"fees_bps": 50, "commission_per_contract": 2},
+        {"slippage_bps": 50, "slippage_ticks": 1},
+        {"fees_bps": float("nan")},
+        {"slippage_bps": float("inf")},
+        {"slippage_ticks": float("nan")},
+        {"commission_per_contract": float("inf")},
+    ],
+)
+def test_roll_rejects_ambiguous_or_nonfinite_costs(arguments) -> None:
+    with pytest.raises(ValueError):
+        BacktestEngineConfig(**arguments)
+
+
+def test_roll_oi_map_cannot_redirect_a_fixed_contract() -> None:
+    # The OI leader changes in Research even if a fixed RIM6 series is used.
+    report = _roll_report(105, native_contract=True)
+    assert {o["active_contract_id"] for o in report["order_rows"]} == {"RIM6"}
+    assert [o["price"] for o in report["order_rows"]] == [100, 105, 105, 108]
+    assert all(
+        t["entry_active_contract_id"] == t["exit_active_contract_id"] == "RIM6"
+        for t in report["trade_rows"]
+    )

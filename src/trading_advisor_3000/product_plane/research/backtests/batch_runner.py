@@ -26,6 +26,7 @@ from .engine import (
     strategy_spec_to_search_spec,
 )
 from .input_requirements import loader_columns_for_search_specs
+from .money import MONEY_MODEL_VERSION
 from .results import backtest_store_contract, write_backtest_artifacts
 
 
@@ -163,6 +164,7 @@ class BacktestBatchRequest:
     def batch_id(self) -> str:
         payload = "|".join(
             (
+                MONEY_MODEL_VERSION,
                 self.campaign_run_id,
                 self.strategy_space_id,
                 self.dataset_version,
