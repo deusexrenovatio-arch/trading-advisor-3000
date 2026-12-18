@@ -1,6 +1,6 @@
 # MOEX margin evidence for v8
 
-Use the [contract decision](../../architecture/product-plane/futures-backtest-money-authority.md)
+Use the [contract decision](../../architecture/product-plane/futures-backtest-money-authority.md#v8-scenario-margin-and-the-v3-ledger)
 and the [synthetic BRQ6 example](../../../tests/product-plane/unit/test_moex_margin_states.py).
 This is an isolated source preparation step. It does not retrieve the archive,
 schedule refreshes or confer historical availability on downloaded documents.
