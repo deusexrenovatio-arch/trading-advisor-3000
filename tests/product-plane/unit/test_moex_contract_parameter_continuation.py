@@ -414,9 +414,9 @@ def test_wrong_prepared_identity_fails_before_spark_and_output(tmp_path, monkeyp
     assert not (tmp_path / "report.json").exists()
 
 
-def test_calibration_guards_still_precede_new_evidence(tmp_path, monkeypatch):
+def test_retired_calibration_guard_precedes_new_evidence(tmp_path, monkeypatch):
     forbidden = _forbid_runtime(monkeypatch)
-    with pytest.raises(ValueError, match="supplied together"):
+    with pytest.raises(ValueError, match="calibrat"):
         job.run_moex_contract_economics_spark_job(
             **_runner_kwargs(
                 tmp_path,

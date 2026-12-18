@@ -38,6 +38,7 @@ _REVIEWED_METADATA_WRITER = (
 def calculation_policy():
     import hashlib
 
+    from trading_advisor_3000.product_plane.common import margin_policy
     from trading_advisor_3000.spark_jobs import moex_contract_economics_job
 
     from . import economics, native_history_refresh
@@ -49,7 +50,12 @@ def calculation_policy():
             module.__name__: hashlib.sha256(
                 Path(module.__file__).read_text(encoding="utf-8-sig").replace("\r\n", "\n").encode()
             ).hexdigest()
-            for module in (economics, native_history_refresh, moex_contract_economics_job)
+            for module in (
+                economics,
+                native_history_refresh,
+                moex_contract_economics_job,
+                margin_policy,
+            )
         },
     }
 

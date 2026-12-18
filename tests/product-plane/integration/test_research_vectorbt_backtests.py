@@ -134,7 +134,7 @@ def _bar(
         execution_margin_required_estimate=10_000.0,
         execution_margin_buffer_pct=0.01,
         economics_effective_from_ts="2026-03-16T00:00:00Z",
-        economics_model_version="moex_contract_economics_v7",
+        economics_model_version="moex_contract_economics_v8",
         previous_contract_id="BR-6.26" if is_roll_bar else None,
         candidate_contract_id=contract_id if is_roll_bar else None,
         adjustment_mode="additive" if series_mode == "continuous_front" else "",

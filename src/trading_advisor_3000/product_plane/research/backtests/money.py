@@ -12,7 +12,7 @@ from trading_advisor_3000.product_plane.common.economics_contract import (
     MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
 )
 
-MONEY_MODEL_VERSION = "futures_trade_ledger.v2"
+MONEY_MODEL_VERSION = "futures_trade_ledger.v3"
 MONEY_SOURCE = "research_bar_views.execution_economics<-canonical_contract_economics"
 MONEY_DATA_CONNECTORS: dict[str, str] = {
     "execution_bar_view": "research_bar_views",

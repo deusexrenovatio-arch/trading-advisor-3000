@@ -798,8 +798,6 @@ def registered_history_refresh_kwargs(root: Path) -> dict:
             dated_official_tc_path=str(evidence.dated_official_tc_path),
             **({"canonical_binding_path": str(binding_path)} if binding_path else {}),
         ),
-        allow_calibrated_latest_margin=True,
-        margin_calibration_as_of_date=date(2026, 8, 14),
         daily_open_interest_path=oi_path,
         daily_open_interest_version=oi.version(),
     )
