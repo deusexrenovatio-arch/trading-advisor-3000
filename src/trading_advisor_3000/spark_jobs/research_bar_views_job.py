@@ -761,6 +761,73 @@ def _with_l0_metrics(
     return base.withColumn("slice_role", F.lit("analysis"))
 
 
+def _margin_timeline(source):
+    """Parse once on the canonical side, never from a cached bar scalar."""
+    from pyspark.sql import functions as F
+
+    strict = {"allowNonNumericNumbers": "false", "allowSingleQuotes": "false"}
+    hashes = F.from_json(
+        _optional_casted_column(source, ("source_document_hashes_json",), "string"),
+        "struct<margin_states:string,_corrupt_record:string>",
+        strict,
+    )
+    flags = F.from_json(
+        _optional_casted_column(source, ("source_flags_json",), "string"),
+        "struct<margin_session_end:string,margin_timeline:array<"
+        "struct<start_us:bigint,end_us:bigint,"
+        "amount:double,quality:string,source_hash:string>>,_corrupt_record:string>",
+        strict,
+    )
+    session_end = F.try_to_timestamp(flags.margin_session_end)
+    valid = (
+        hashes._corrupt_record.isNull()
+        & hashes.margin_states.rlike(r"^[0-9a-f]{64}\z")
+        & flags._corrupt_record.isNull()
+        & flags.margin_session_end.rlike(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\z")
+        & (session_end <= F.col("effective_to_ts"))
+    )
+    for field in ("factor", "as_of_date", "rank", "source"):
+        name = f"margin_calibration_{field}"
+        if name in source.columns:
+            valid = valid & F.col(name).isNull()
+    return F.when(
+        valid,
+        F.struct(flags.margin_timeline.alias("spans"), F.unix_micros(session_end).alias("end_us")),
+    )
+
+
+def _fill_margin(dataframe):
+    """Evaluate the half-open timeline on the same UTC clock as the native fill."""
+    from pyspark.sql import functions as F
+
+    if not {"session_date", "session_close_ts"}.issubset(dataframe.columns):
+        return F.lit(None).cast("double")
+    instant = F.unix_micros(F.col("bar.__economics_join_ts"))
+    timeline = F.col("econ.__margin_timeline.spans")
+    hits = F.filter(timeline, lambda x: (x.start_us <= instant) & (instant < x.end_us))
+    # Count before validating amounts. An invalid overlapping state must not
+    # silently select the other observation.
+    state = F.get(hits, 0)
+    return F.when(
+        (F.col("econ.economics_model_version") == MOEX_CONTRACT_ECONOMICS_MODEL_VERSION)
+        & F.col("bar.session_close_ts").isNotNull()
+        & F.col("econ.__effective_session_date").isNotNull()
+        & (
+            F.col("bar.timeframe").isin(*WEEKLY_TIMEFRAMES)
+            | (F.col("bar.session_date") == F.col("econ.__effective_session_date"))
+        )
+        & F.forall(timeline, lambda x: x.start_us < x.end_us)
+        & (F.size(hits) == 1)
+        & (state.start_us >= F.unix_micros(F.col("econ.econ_effective_from_ts")))
+        & (state.end_us <= F.col("econ.__margin_timeline.end_us"))
+        & state.quality.isin("official_initial_margin", "scenario_no_k")
+        & state.source_hash.rlike(r"^[0-9a-f]{64}\z")
+        & (state.amount > 0)
+        & (state.amount < float("inf")),
+        state.amount,
+    )
+
+
 def _with_execution_economics(
     *,
     spark: object,
@@ -803,7 +870,10 @@ def _with_execution_economics(
         F.col("step_price_rub").alias("execution_step_price_rub"),
         F.col("lot_volume").alias("execution_lot_volume"),
         F.col("tick_value_currency").alias("execution_tick_value_currency"),
-        F.col("margin_required_estimate").alias("execution_margin_required_estimate"),
+        _optional_casted_column(source, ("effective_session_date",), "date").alias(
+            "__effective_session_date"
+        ),
+        _margin_timeline(source).alias("__margin_timeline"),
         F.col("margin_buffer_pct").alias("execution_margin_buffer_pct"),
         F.col("effective_from_ts").alias("economics_effective_from_ts"),
         F.col("effective_to_ts").alias("economics_effective_to_ts"),
@@ -858,7 +928,7 @@ def _with_execution_economics(
             F.col("econ.execution_step_price_rub"),
             F.col("econ.execution_lot_volume"),
             F.col("econ.execution_tick_value_currency"),
-            F.col("econ.execution_margin_required_estimate"),
+            _fill_margin(dataframe).alias("execution_margin_required_estimate"),
             F.col("econ.execution_margin_buffer_pct"),
             F.col("econ.economics_effective_from_ts"),
             F.col("econ.economics_effective_to_ts"),
@@ -1107,6 +1177,7 @@ def _pit_active_front_bar_views(
     start_ts: str | None,
     end_ts: str | None,
     warmup_bars: int,
+    canonical_contract_economics_path: Path | None = None,
     usage_context: BarUsageContextFrames | None = None,
     refresh_windows: tuple[Mapping[str, object], ...] = (),
 ):
@@ -1209,39 +1280,15 @@ def _pit_active_front_bar_views(
         "cumulative_additive_offset",
         "ratio_factor",
         _scheduled_roll_exit(bars).alias("execution_roll_exit"),
-        _optional_casted_column(bars, ("execution_min_step",), "double").alias(
-            "execution_min_step"
-        ),
-        _optional_casted_column(bars, ("execution_fx_rate_to_rub",), "double").alias(
-            "execution_fx_rate_to_rub"
-        ),
-        _optional_casted_column(bars, ("execution_last_settle_price",), "double").alias(
-            "execution_last_settle_price"
-        ),
-        _optional_casted_column(bars, ("execution_step_price_rub",), "double").alias(
-            "execution_step_price_rub"
-        ),
-        _optional_casted_column(bars, ("execution_lot_volume",), "double").alias(
-            "execution_lot_volume"
-        ),
-        _optional_casted_column(bars, ("execution_tick_value_currency",), "double").alias(
-            "execution_tick_value_currency"
-        ),
-        _optional_casted_column(bars, ("execution_margin_required_estimate",), "double").alias(
-            "execution_margin_required_estimate"
-        ),
-        _optional_casted_column(bars, ("execution_margin_buffer_pct",), "double").alias(
-            "execution_margin_buffer_pct"
-        ),
-        _optional_casted_column(bars, ("economics_effective_from_ts",), "timestamp").alias(
-            "economics_effective_from_ts"
-        ),
-        _optional_casted_column(bars, ("economics_effective_to_ts",), "timestamp").alias(
-            "economics_effective_to_ts"
-        ),
-        _optional_casted_column(bars, ("economics_model_version",), "string").alias(
-            "economics_model_version"
-        ),
+    )
+    # PIT can outlive the source publication that produced its cached CF
+    # scalars. Resolve against the pinned economics and actual fill just as
+    # native bars do. Absence of that source permits signal-only replay.
+    base = _with_execution_economics(
+        spark=spark,
+        dataframe=base,
+        canonical_contract_economics_path=canonical_contract_economics_path,
+        contract_column="active_contract_id",
     )
     base = _with_l0_metrics(
         base,
@@ -1845,6 +1892,7 @@ def run_research_bar_views_spark_job(
                 _pit_active_front_bar_views(
                     spark=spark,
                     continuous_front_bars_path=continuous_front_bars_path,
+                    canonical_contract_economics_path=canonical_contract_economics_path,
                     canonical_bar_provenance_path=canonical_bar_provenance_path,
                     canonical_session_intervals_path=canonical_session_intervals_path,
                     canonical_session_calendar_path=canonical_session_calendar_path,

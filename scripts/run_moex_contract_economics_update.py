@@ -20,6 +20,7 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     replace_delta_table_rows,
     write_delta_table_rows,
 )
+from trading_advisor_3000.product_plane.data_plane.moex.baseline_update import margin_state_options
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
     moex_economics_store_contract,
 )
@@ -209,8 +210,8 @@ def _raw_contract_rows(
                 "trade_date": trade_date.isoformat(),
                 "assetcode": str(payload.get("ASSETCODE") or payload.get("assetcode") or ""),
                 "contract_shortname": str(payload.get("SHORTNAME") or ""),
-                "last_trade_date": payload.get("MATDATE") or payload.get("LASTTRADEDATE"),
-                "last_del_date": payload.get("MATDATE") or payload.get("LASTDELDATE"),
+                "last_trade_date": payload.get("LASTTRADEDATE"),
+                "last_del_date": payload.get("LASTDELDATE"),
                 "min_step": payload.get("MINSTEP"),
                 "lot_volume": payload.get("LOTVOLUME"),
                 "official_step_price": payload.get("STEPPRICE"),
@@ -425,14 +426,17 @@ def main() -> None:
     parser.add_argument("--rms-source", choices=["iss", "jsonl"], default="iss")
     parser.add_argument("--rms-limits-jsonl", default="")
     parser.add_argument("--rms-staticparams-jsonl", default="")
-    parser.add_argument("--allow-calibrated-latest-margin", action="store_true")
-    parser.add_argument("--margin-calibration-as-of-date", type=date.fromisoformat)
+    parser.add_argument("--margin-states-path", type=Path)
+    parser.add_argument("--margin-states-sha256")
     args = parser.parse_args()
-    if args.allow_calibrated_latest_margin != (args.margin_calibration_as_of_date is not None):
-        parser.error(
-            "--allow-calibrated-latest-margin and --margin-calibration-as-of-date "
-            "must be supplied together"
+    try:
+        states = margin_state_options(
+            args.margin_states_path.resolve() if args.margin_states_path is not None else None,
+            args.margin_states_sha256,
+            preflight=True,
         )
+    except (OSError, ValueError) as exc:
+        parser.error(f"margin states: {exc}")
 
     trade_dates = _date_window(
         trade_date=str(args.trade_date),
@@ -646,8 +650,7 @@ def main() -> None:
             raw_rms_limits_path=raw_paths["raw_moex_rms_limits"],
             raw_rms_staticparams_path=raw_paths["raw_moex_rms_staticparams"],
             output_dir=canonical_root,
-            allow_calibrated_latest_margin=args.allow_calibrated_latest_margin,
-            margin_calibration_as_of_date=args.margin_calibration_as_of_date,
+            **states,
             canonical_session_calendar_path=session_calendar_path,
             run_id=run_id,
             report_path=evidence_root / "contract-economics-report.json",

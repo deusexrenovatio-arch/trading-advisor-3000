@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -84,6 +84,7 @@ def _contract_economics_row(
     effective_to_ts: str | None = "2026-07-13T06:00:00Z",
     fx_rate_to_rub: float = 1.0,
 ) -> dict[str, object]:
+    close = effective_session_date + "T20:50:00.000001Z"
     return {
         "contract_id": contract_id,
         "instrument_id": f"FUT_{contract_id}",
@@ -108,8 +109,26 @@ def _contract_economics_row(
                 ("contract_available_ts", "fx_available_ts", "risk_available_from_ts"),
                 economics_session_date + "T18:00:00Z",
             )
-            | {"effective_session_source": "canonical_session_calendar"}
+            | {
+                "effective_session_source": "canonical_session_calendar",
+                "margin_session_end": close,
+                "margin_timeline": [
+                    {
+                        "start_us": int(
+                            datetime.fromisoformat(effective_from_ts).timestamp() * 1_000_000
+                        ),
+                        "end_us": int(datetime.fromisoformat(close).timestamp() * 1_000_000),
+                        "amount": 1_000.0,
+                        "quality": "official_initial_margin",
+                        "source_hash": "a" * 64,
+                    }
+                ],
+            }
         ),
+        "maturity_rank": 1,
+        "radius_source": "source",
+        "margin_required_no_buffer": 1_000.0,
+        "source_document_hashes_json": json.dumps({"margin_states": "b" * 64}),
         "last_settle_price": 100.0,
         "mr1": 0.1,
         "radius_pct": 15.0,
@@ -600,6 +619,8 @@ def test_baseline_update_reuses_covered_published_economics_when_source_is_tempo
     _write_contract_economics_table(
         economics_table_path,
         contract_ids=("BRM6",),
+        effective_session_date=target_session_date,
+        effective_from_ts=f"{target_session_date}T06:00:00Z",
         additional_rows=older_invalid_rows,
     )
     version_before = delta_table_version(economics_table_path)
@@ -738,7 +759,7 @@ def test_baseline_update_reuses_covered_published_economics_when_source_is_tempo
         == target_session_date
     )
     assert report["economics_refresh"]["published_coverage"]["effective_session_dates"] == [
-        "2026-07-11"
+        target_session_date
     ]
     assert report["economics_refresh"]["published_coverage"]["economics_session_dates"] == [
         "2026-07-10"
@@ -875,9 +896,13 @@ def test_baseline_update_fails_closed_when_published_economics_coverage_is_incom
     assert blocked_report["published_coverage"]["invalid_contracts"] == expected_invalid_contracts
 
 
+@pytest.mark.parametrize(
+    "dates", [{}, {"LASTTRADEDATE": "2026-07-13", "LASTDELDATE": "2026-07-14"}]
+)
 def test_contract_economics_refresh_writes_iss_raw_side_tables(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    dates: dict[str, str],
 ) -> None:
     class _Client:
         def fetch_futures_contract_securities(self) -> list[dict[str, object]]:
@@ -891,6 +916,7 @@ def test_contract_economics_refresh_writes_iss_raw_side_tables(
                     "INITIALMARGIN": 17_721.61,
                     "LASTSETTLEPRICE": 93.99,
                     "MATDATE": "2026-07-15",
+                    **dates,
                 }
             ]
 
@@ -938,7 +964,33 @@ def test_contract_economics_refresh_writes_iss_raw_side_tables(
                 }
             ]
 
+    import hashlib
+
+    from trading_advisor_3000.dagster_defs import moex_historical_assets as assets
+
+    packet = tmp_path / "states.jsonl"
+    packet.write_text(
+        '{"contract_id":"BRN6","economics_session_date":"2026-06-11",'
+        '"effective_session_date":"2026-06-12","states":[]}',
+        encoding="utf-8",
+    )
+    pin = hashlib.sha256(packet.read_bytes()).hexdigest()
+    config = assets.build_moex_baseline_update_run_config(
+        baseline_root=tmp_path,
+        run_id="pinned-margin",
+        margin_states_path=packet,
+        margin_states_sha256=pin,
+    )["ops"]["moex_baseline_update"]["config"]
+    assert config["margin_states_path"] == packet.as_posix()
+    assert config["margin_states_sha256"] == pin
+    assert "allow_calibrated_latest_margin" not in config
+    assert "margin_calibration_as_of_date" not in config
+
     def _fake_job(**kwargs):
+        assert kwargs["margin_states_path"] == packet
+        assert kwargs["margin_states_sha256"] == pin
+        assert "allow_calibrated_latest_margin" not in kwargs
+        assert "margin_calibration_as_of_date" not in kwargs
         contract_rows = read_delta_table_rows(kwargs["raw_contract_specs_path"], limit=10)
         fx_rows = read_delta_table_rows(kwargs["raw_fx_rates_path"], limit=10)
         limits_rows = read_delta_table_rows(kwargs["raw_rms_limits_path"], limit=10)
@@ -947,6 +999,8 @@ def test_contract_economics_refresh_writes_iss_raw_side_tables(
         assert contract_dates == {"2026-06-10", "2026-06-11"}
         current_contract = next(row for row in contract_rows if row["trade_date"] == "2026-06-11")
         assert current_contract["moex_secid"] == "BRN6"
+        assert current_contract["last_trade_date"] == dates.get("LASTTRADEDATE")
+        assert current_contract["last_del_date"] == dates.get("LASTDELDATE")
         assert json.loads(str(current_contract["raw_payload_json"]))["SECID"] == "BRN6"
         assert len(fx_rows) == 1
         assert fx_rows[0]["fx_pair"] == "USD/RUB"
@@ -1001,6 +1055,7 @@ def test_contract_economics_refresh_writes_iss_raw_side_tables(
         canonical_economics_root=tmp_path / "canonical" / "economics",
         evidence_dir=tmp_path / "evidence",
         run_id="money-math-refresh",
+        economics_calculation_options=assets._baseline_economics_options(config),
         ingest_till_utc="2026-06-11T19:30:00Z",
         changed_windows=[],
         refresh_window_days=7,
@@ -1423,9 +1478,11 @@ def test_baseline_update_persists_pending_windows_when_session_schedule_fails(
     ).exists()
 
 
+@pytest.mark.parametrize("pinned", [False, True])
 def test_baseline_update_persists_pending_windows_when_economics_refresh_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    pinned: bool,
 ) -> None:
     raw_table_path, canonical_bars_path, canonical_provenance_path = _write_empty_baseline(tmp_path)
     changed_windows = [
@@ -1445,6 +1502,12 @@ def test_baseline_update_persists_pending_windows_when_economics_refresh_fails(
     def _failing_economics(**kwargs):
         stage_order.append("economics")
         assert kwargs["changed_windows"] == changed_windows
+        if pinned:
+            raise baseline_module.EconomicsSourceUnavailable(
+                target_session_date="2026-04-22",
+                required_contract_ids=("BRM6",),
+                missing_sources=("indicative_fx",),
+            )
         raise RuntimeError("economics inputs missing")
 
     def _unexpected_canonical(**_kwargs):
@@ -1453,8 +1516,30 @@ def test_baseline_update_persists_pending_windows_when_economics_refresh_fails(
     monkeypatch.setattr(baseline_module, "refresh_moex_contract_economics", _failing_economics)
     monkeypatch.setattr(baseline_module, "run_historical_canonical_route", _unexpected_canonical)
 
-    with pytest.raises(RuntimeError, match="economics inputs missing"):
+    options = {}
+    if pinned:
+        import hashlib
+
+        packet = tmp_path / "states.jsonl"
+        packet.write_text(
+            '{"contract_id":"BRM6","economics_session_date":"2026-04-21",'
+            '"effective_session_date":"2026-04-22","states":[]}',
+            encoding="utf-8",
+        )
+        options = {
+            "margin_states_path": packet,
+            "margin_states_sha256": hashlib.sha256(packet.read_bytes()).hexdigest(),
+        }
+        monkeypatch.setattr(
+            baseline_module,
+            "reuse_published_economics_after_source_unavailable",
+            lambda **_: pytest.fail("unverified old packet was reused"),
+        )
+    with pytest.raises(
+        RuntimeError, match="indicative FX" if pinned else "economics inputs missing"
+    ):
         baseline_module.run_moex_baseline_update(
+            economics_calculation_options=options,
             mapping_registry_path=tmp_path / "mapping.yaml",
             universe_path=tmp_path / "universe.yaml",
             raw_table_path=raw_table_path,
@@ -3106,6 +3191,13 @@ def test_bootstrap_raw_window_uses_spark_delta_hot_table_runtime(
         {"allow_calibrated_latest_margin": True},
         {"margin_calibration_as_of_date": "2026-08-14"},
         {"allow_calibrated_latest_margin": 1},
+        {
+            "allow_calibrated_latest_margin": True,
+            "margin_calibration_as_of_date": date(2026, 8, 14),
+        },
+        {"margin_states_path": Path("states.jsonl")},
+        {"margin_states_sha256": "0" * 64},
+        {"margin_states_path": Path("states.jsonl"), "margin_states_sha256": "0" * 64},
     ],
 )
 def test_baseline_calibration_guard_precedes_source_and_output_writes(
@@ -3298,9 +3390,11 @@ def test_economics_fallback_rejects_advanced_renewal_input(tmp_path, advanced):
     "model,calibrated_as_of,target,accepted",
     [
         ("moex_contract_economics_v6", None, "2026-07-11", False),
+        ("moex_contract_economics_v7", None, "2026-07-11", False),
+        (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, None, "2026-07-11", True),
         (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, "2026-08-14", "2026-07-11", False),
         (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, "2026-07-10", "2026-07-12", False),
-        (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, "2026-07-10", "2026-07-11", True),
+        (MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, "2026-07-10", "2026-07-11", False),
     ],
 )
 def test_reuse_rejects_old_models_and_out_of_session_calibration(
@@ -3380,26 +3474,18 @@ def test_official_margin_reuse_requires_verified_calendar(tmp_path, source, end,
         (None, "2026-07-10T18:00:01Z", False),
     ],
 )
-@pytest.mark.parametrize("calibrated", [False, True])
-def test_reuse_requires_timely_fx_capture(tmp_path, published, received, accepted, calibrated):
+@pytest.mark.parametrize("scenario", [False, True])
+def test_reuse_requires_timely_fx_capture(tmp_path, published, received, accepted, scenario):
     from trading_advisor_3000.product_plane.data_plane.moex.economics_reuse import (
         _published_contract_economics_coverage,
     )
 
     row = _contract_economics_row("BRM6", fx_rate_to_rub=90.0)
     row["quote_currency"] = "USD"
-    if calibrated:
-        row.update(
-            official_initial_margin=None,
-            model_quality="calibrated_asset_rank",
-            margin_calibration_factor=2.0,
-            margin_calibration_as_of_date="2026-07-10",
-            margin_calibration_source="latest_official_asset_rank",
-            maturity_rank=1,
-            margin_calibration_rank=1,
-            margin_radius_adjusted=500.0,
-        )
     flags = json.loads(row["source_flags_json"])
+    if scenario:
+        row.update(official_initial_margin=None, model_quality="scenario_no_k")
+        flags["margin_timeline"][0]["quality"] = "scenario_no_k"
     flags.update(fx_available_ts=published, fx_capture_ts=received)
     row["source_flags_json"] = json.dumps(flags)
     _write_contract_economics_table(
@@ -3414,6 +3500,75 @@ def test_reuse_requires_timely_fx_capture(tmp_path, published, received, accepte
         ),
     )
     assert (coverage["status"] == "PASS") is accepted
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "gap",
+        "short",
+        "overlap",
+        "legacy",
+        "source",
+        "hash",
+        "amount",
+        "official",
+        "carry",
+        "blocked",
+        "no_close",
+        "overnight",
+        "wrong_day",
+        "valid",
+    ],
+)
+def test_reuse_requires_complete_no_k_timeline(tmp_path, defect):
+    from trading_advisor_3000.product_plane.data_plane.moex.economics_reuse import (
+        _published_contract_economics_coverage,
+    )
+
+    row = _contract_economics_row("BRM6")
+    flags = json.loads(row["source_flags_json"])
+    a = flags["margin_timeline"][0]
+    b = dict(a, start_us=a["start_us"] + 3_600_000_000, amount=1500.0, source_hash="c" * 64)
+    a["end_us"] = b["start_us"]
+    flags["margin_timeline"].append(b)
+    if defect == "gap":
+        b["start_us"] += 1
+    if defect == "overlap":
+        b["start_us"] -= 1
+    if defect == "short":
+        b["end_us"] -= 1
+    if defect == "legacy":
+        row["margin_calibration_factor"] = 1.0
+    if defect == "source":
+        b.pop("source_hash")
+    if defect == "hash":
+        row.pop("source_document_hashes_json")
+    if defect == "amount":
+        a["amount"] = 999.0
+    if defect == "official":
+        row["official_initial_margin"] = 999.0
+    if defect == "blocked":
+        flags["execution_admissible"] = False
+    if defect == "no_close":
+        flags.pop("margin_session_end")
+    if defect in ("overnight", "wrong_day"):
+        b["end_us"] += 86_400_000_000
+    if defect == "wrong_day":
+        flags["margin_session_end"] = "2026-07-12T20:50:00.000001Z"
+    row["source_flags_json"] = json.dumps(flags)
+    _write_contract_economics_table(
+        tmp_path / "canonical_contract_economics.delta", contract_ids=(), additional_rows=(row,)
+    )
+    coverage = _published_contract_economics_coverage(
+        canonical_economics_root=tmp_path,
+        source_error=baseline_module.EconomicsSourceUnavailable(
+            target_session_date="2026-07-12" if defect == "carry" else "2026-07-11",
+            required_contract_ids=("BRM6",),
+            missing_sources=("rms_limits",),
+        ),
+    )
+    assert (coverage["status"] == "PASS") is (defect == "valid")
 
 
 @pytest.mark.parametrize("problem", ["stale", "ambiguous"])
@@ -3431,6 +3586,8 @@ def test_economics_scoped_reuse_retains_quality_rejection(tmp_path, problem):
     _write_contract_economics_table(
         root / "canonical_contract_economics.delta",
         contract_ids=("BRM6",),
+        effective_session_date="2026-07-15" if problem == "stale" else "2026-07-11",
+        effective_from_ts="2026-07-15T06:00:00Z" if problem == "stale" else "2026-07-11T06:00:00Z",
         effective_to_ts="2026-07-16T06:00:00Z",
         additional_rows=extra,
     )

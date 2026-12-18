@@ -38,7 +38,7 @@ def _metadata(rows: int = 3) -> pd.DataFrame:
             "execution_lot_volume": [10.0] * rows,
             "execution_tick_value_currency": [1.0] * rows,
             "execution_margin_required_estimate": [15_000.0] * rows,
-            "economics_model_version": ["moex_contract_economics_v7"] * rows,
+            "economics_model_version": ["moex_contract_economics_v8"] * rows,
             "economics_effective_from_ts": ["2026-03-16T00:00:00Z"] * rows,
         }
     )
@@ -56,6 +56,19 @@ def test_execution_economics_resolves_tick_contract_from_research_connector() ->
     assert economics.tick_value == pytest.approx(10.0)
     assert economics.notional_value == pytest.approx(10_000.0)
     assert economics.money_source == MONEY_SOURCE
+
+
+def test_pre_scenario_economics_and_ledger_are_incompatible() -> None:
+    from trading_advisor_3000.product_plane.research.backtests.results import require_current_money
+
+    row = _metadata(1).iloc[0].to_dict()
+    row["economics_model_version"] = "moex_contract_economics_v7"
+    with pytest.raises(MoneyModelError, match="unsupported economics_model_version"):
+        execution_economics_from_row(
+            row, entry_price=100, commission_per_contract=0, slippage_ticks=0
+        )
+    with pytest.raises(ValueError, match="incompatible money_model_version"):
+        require_current_money([{"money_model_version": "futures_trade_ledger.v2"}])
 
 
 def test_risk_sizing_uses_stop_distance_and_margin_cap() -> None:

@@ -42,7 +42,7 @@ def _frame(rows: list[dict[str, object]]) -> pd.DataFrame:
         "execution_margin_required_estimate": 10_000.0,
         "execution_margin_buffer_pct": 0.01,
         "economics_effective_from_ts": "2026-03-16T00:00:00Z",
-        "economics_model_version": "moex_contract_economics_v7",
+        "economics_model_version": "moex_contract_economics_v8",
     }
     for column, value in money_defaults.items():
         if column not in frame.columns:
@@ -611,7 +611,7 @@ def test_money_ledger_sizes_before_vectorbt_and_collects_ledger_pnl() -> None:
     assert collected["param_result_rows"][0]["net_pnl"] == pytest.approx(
         sum(float(row["net_pnl"]) for row in collected["trade_rows"])
     )
-    assert collected["param_result_rows"][0]["money_model_version"] == "futures_trade_ledger.v2"
+    assert collected["param_result_rows"][0]["money_model_version"] == "futures_trade_ledger.v3"
 
 
 def test_trend_search_spec_declares_mtf_input_contract_without_mtf_indicator_inputs() -> None:
@@ -897,7 +897,7 @@ def test_optuna_family_search_records_delta_first_optimizer_provenance() -> None
     assert report["optimizer_study_rows"][0]["study_config_json"]["ask_tell_batch_size"] == 2
     assert (
         report["optimizer_study_rows"][0]["study_config_json"]["money_model_version"]
-        == "futures_trade_ledger.v2"
+        == "futures_trade_ledger.v3"
     )
     diagnostics = report["optimizer_study_rows"][0]["study_config_json"][
         "parameter_space_diagnostics"
@@ -1227,7 +1227,7 @@ def _roll_report(
             "execution_last_settle_price": 99.0,
             "execution_margin_required_estimate": margin,
             "economics_effective_from_ts": "2026-03-16T00:00:00Z",
-            "economics_model_version": "moex_contract_economics_v7",
+            "economics_model_version": "moex_contract_economics_v8",
         }
     ).set_index("ts", drop=False)
     if flat:

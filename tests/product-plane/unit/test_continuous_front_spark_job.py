@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 # ruff: noqa: E501
+import json
+from datetime import datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -9,6 +11,7 @@ from deltalake import write_deltalake
 
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import write_delta_table_rows
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
+    MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
     moex_economics_store_contract,
 )
 from trading_advisor_3000.product_plane.research.continuous_front import (
@@ -22,7 +25,6 @@ from trading_advisor_3000.spark_jobs import continuous_front_job as job
 def _synthetic_br_calendar():
     """Explicit test dates/order, not retained exchange-calendar evidence."""
     import copy
-    import json
     from datetime import date, timedelta
 
     seed = json.loads(
@@ -116,6 +118,15 @@ def _contract_economics_row(
     step_price_rub: float,
     margin_required_estimate: float,
 ) -> dict[str, object]:
+    start = "2022-03-20T19:00:00Z"
+    stop = "2022-03-21T20:50:00Z"
+    timing = dict(
+        start_us=int(datetime.fromisoformat(start).timestamp()) * 1_000_000,
+        end_us=int(datetime.fromisoformat(stop).timestamp()) * 1_000_000,
+        amount=margin_required_estimate,
+        quality="scenario_no_k",
+        source_hash="a" * 64,
+    )
     return {
         "contract_id": contract_id,
         "instrument_id": "BR",
@@ -123,9 +134,9 @@ def _contract_economics_row(
         "assetcode": "BR",
         "economics_session_date": "2022-03-20",
         "effective_session_date": "2022-03-21",
-        "clearing_type": "tc",
-        "effective_from_ts": "2022-03-20T19:00:00Z",
-        "effective_to_ts": None,
+        "clearing_type": "mc",
+        "effective_from_ts": start,
+        "effective_to_ts": stop,
         "min_step": 0.01,
         "lot_volume": 10.0,
         "quote_currency": "USD",
@@ -133,24 +144,26 @@ def _contract_economics_row(
         "tick_value_currency": 0.1,
         "step_price_rub": step_price_rub,
         "official_step_price": step_price_rub,
-        "official_initial_margin": margin_required_estimate / 1.05,
+        "official_initial_margin": None,
         "last_settle_price": 100.0,
         "mr1": 0.12,
         "radius_pct": 15.0,
         "radius_source": "source",
         "margin_formula_base": 10_000.0,
         "margin_radius_adjusted": 11_500.0,
-        "margin_required_no_buffer": margin_required_estimate / 1.05,
-        "margin_buffer_pct": 0.05,
+        "margin_required_no_buffer": margin_required_estimate,
+        "margin_buffer_pct": 0.0,
         "margin_required_estimate": margin_required_estimate,
         "maturity_rank": 1,
         "days_to_expiry": 30,
         "expiration_date": "2022-04-15",
-        "model_version": "v1",
+        "model_version": MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
         "buffer_policy_version": "buffer-v1",
-        "model_quality": "estimated",
-        "source_flags_json": "{}",
-        "source_document_hashes_json": "{}",
+        "model_quality": "scenario_no_k",
+        "source_flags_json": json.dumps(
+            {"margin_timeline": [timing], "margin_session_end": "2022-03-21T20:50:00.000000Z"}
+        ),
+        "source_document_hashes_json": json.dumps({"margin_states": "b" * 64}),
         "created_at": "2022-03-20T19:05:00Z",
     }
 
@@ -430,13 +443,109 @@ def test_continuous_front_spark_job_rejects_calendar_expiry_policy_variant(
         )
 
 
+def test_margin_requires_a_unique_v8_interval_at_actual_fill(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("pyspark.sql")
+    from trading_advisor_3000.spark_jobs import research_bar_views_job as views
+
+    monkeypatch.setenv("TA3000_SPARK_RUNTIME_ROOT", (tmp_path / "spark-runtime").as_posix())
+    spark = job._create_spark_session("execution-margin-timeline", "local[1]")
+    try:
+        # Absolute micros, intentionally not derived from the reader's clock logic.
+        early = dict(
+            start_us=1_000_000,
+            end_us=2_000_000,
+            amount=100.25,
+            quality="scenario_no_k",
+            source_hash="a" * 64,
+        )
+        late = dict(
+            early,
+            start_us=2_000_000,
+            end_us=3_000_000,
+            amount=150.5,
+            quality="official_initial_margin",
+        )
+        cases = {
+            "BR": [early, late],
+            "TAIL": [early, dict(late, amount=9000.5)],
+            "OVERLAP": [early, early],
+            "BAD": [dict(early, amount=-20)],
+            "OUTSIDE": [dict(early, start_us=999_999)],
+            "REVERSED": [dict(early, end_us=1_000_000)],
+            "NONFINITE": [dict(early, amount="Infinity")],
+            "NOPACKET": [early],
+            "NOCLOSE": [early],
+            "KFIELD": [early],
+            "BADDATE": [early],
+            "BADHASH": [dict(early, source_hash="")],
+            "K": [dict(early, quality="calibrated_nearest_rank")],
+            "STALE": [early],
+            "EMPTY": [],
+            "UNBOUNDED": [early],
+            "MALFORMED": [],
+        }
+        ends = {
+            "MISSING": None,
+            "NOPRECISION": "1970-01-01T00:00:03Z",
+            "BADTIME": "1970-02-31T00:00:03.000000Z",
+            "OVERRUN": "1970-01-01T00:00:01.999999Z",
+            "AFTERPRICE": "1970-01-01T00:00:04.000001Z",
+        }
+        cases.update(dict.fromkeys(ends, [early]))
+        flags = []
+        for key, value in cases.items():
+            payload = {"margin_timeline": value}
+            if end := ends.get(key, "1970-01-01T00:00:03.000000Z"):
+                payload["margin_session_end"] = end
+            flags.append((key, json.dumps(payload) if key != "MALFORMED" else "not-json"))
+        source = spark.sql(f"""
+            SELECT key contract_id, CASE key WHEN 'STALE' THEN 'moex_contract_economics_v7'
+                ELSE 'moex_contract_economics_v8' END model_version, 'mc' clearing_type,
+                timestamp_micros(1000000) effective_from_ts,
+                CASE WHEN key <> 'UNBOUNDED' THEN timestamp_micros(4000000) END effective_to_ts,
+                1D min_step, 1D fx_rate_to_rub, 1D last_settle_price, 1D step_price_rub,
+                1D lot_volume, 1D tick_value_currency, 999D margin_required_estimate,
+                0D margin_buffer_pct, flags source_flags_json,
+                CASE WHEN key <> 'NOPACKET' THEN to_json(named_struct(
+                    'margin_states', repeat('b', 64))) END source_document_hashes_json,
+                CASE WHEN key = 'KFIELD' THEN 1.01D END margin_calibration_factor,
+                CASE WHEN key = 'BADDATE' THEN DATE '1970-01-02'
+                    ELSE DATE '1970-01-01' END effective_session_date
+            FROM VALUES {", ".join(f"('{key}', '{raw}')" for key, raw in flags)} AS t(key,flags)
+        """)
+        monkeypatch.setattr(views, "read_spark_delta", lambda *_: source)
+        bars = spark.sql(f"""
+            SELECT key contract_id, timeframe, timestamp_micros(fill) bar_end_ts,
+                CASE WHEN key <> 'NOCLOSE' THEN timestamp_micros(cap) END session_close_ts,
+                DATE '1970-01-01' session_date
+            FROM VALUES
+                {", ".join(f"('{key}', '15m', 1999999, 3500000)" for key in cases)},
+                ('BR', '1m', 2000000, 3500000), ('BR', '4h', 3000000, 3500000),
+                ('BR', '1d', 2500000, 1999999), ('BR', '1w', 2500000, 1999999)
+                AS t(key,timeframe,fill,cap)
+        """)
+        result = views._with_execution_economics(
+            spark=spark,
+            dataframe=bars,
+            canonical_contract_economics_path=Path("economics.delta"),
+            contract_column="contract_id",
+        ).collect()
+        got = {(r.contract_id, r.timeframe): r.execution_margin_required_estimate for r in result}
+        assert len(got) == len(result) == len(cases) + 4
+        assert got["BR", "15m"] == got["TAIL", "15m"] == 100.25
+        assert got["BR", "1m"] == got["BR", "1w"] == 150.5
+        assert got["BR", "1d"] == 100.25
+        assert got["BR", "4h"] is None
+        invalid = cases.keys() - {"BR", "TAIL"}
+        assert {k: got[k, "15m"] for k in invalid} == dict.fromkeys(invalid)
+    finally:
+        spark.stop()
+
+
 def test_current_money_requires_unique_main_clearing_intervals(tmp_path: Path, monkeypatch) -> None:
     pytest.importorskip("pyspark.sql")
     from py4j.protocol import Py4JJavaError
 
-    from trading_advisor_3000.product_plane.data_plane.moex.economics import (
-        MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
-    )
     from trading_advisor_3000.spark_jobs import research_bar_views_job as views
 
     monkeypatch.setenv("TA3000_SPARK_RUNTIME_ROOT", (tmp_path / "spark-runtime").as_posix())
@@ -465,7 +574,8 @@ def test_current_money_requires_unique_main_clearing_intervals(tmp_path: Path, m
                 spark=spark,
                 dataframe=spark.sql(f"""
                     SELECT '{symbol}' AS contract_id, '15m' AS timeframe,
-                           TIMESTAMP '2022-03-22 10:14:59' AS bar_end_ts
+                           DATE '2022-03-21' AS session_date,
+                           TIMESTAMP '2022-03-21 10:14:59' AS bar_end_ts
                 """),
                 canonical_contract_economics_path=economics_path,
                 contract_column="contract_id",
@@ -567,10 +677,14 @@ def test_spark_native_adjustment_uses_backward_current_anchor(
             "instrument_id",
             "timeframe",
             "ts",
+            "ts AS bar_start_ts",
             "ts + INTERVAL 899 SECONDS AS bar_end_ts",
+            "'core' AS session_interval_id",
+            "1 AS source_interval",
         ).write.format("delta").save(str(provenance_path))
         spark.sql("""
             SELECT 'BR' AS instrument_id, '15m' AS timeframe, DATE '2022-03-21' AS session_date,
+            TIMESTAMP '2022-03-21 06:50:00' AS session_open_ts, 'regular' AS session_class,
             TIMESTAMP '2022-03-21 20:50:00' AS session_close_ts
         """).write.format("delta").save(str(calendar_path))
         economics_path = tmp_path / "canonical_contract_economics.delta"
@@ -661,10 +775,40 @@ def test_spark_native_adjustment_uses_backward_current_anchor(
         assert ladder["cumulative_offset_before"] == pytest.approx(10.0)
         assert ladder["cumulative_offset_after"] == pytest.approx(0.0)
 
-        # A narrow correction window must retain the causal prefix and also
-        # refresh later rows whose roll state depends on that correction.
         from pyspark.sql import functions as F
 
+        from trading_advisor_3000.spark_jobs import research_bar_views_job as views
+
+        # A stale CF cache is never a substitute for the pinned canonical timeline.
+        stale = tmp_path / "front.delta"
+        tables["continuous_front_bars"].withColumn(
+            "execution_margin_required_estimate", F.lit(999.0)
+        ).write.format("delta").save(str(stale))
+        monkeypatch.setattr(views, "_with_bar_usage_contract", lambda **kw: kw["dataframe"])
+
+        def pit_margins(path):
+            pit = views._pit_active_front_bar_views(
+                spark=spark,
+                continuous_front_bars_path=stale,
+                canonical_bar_provenance_path=provenance_path,
+                canonical_session_intervals_path=tmp_path / "intervals.delta",
+                canonical_session_calendar_path=calendar_path,
+                canonical_contract_economics_path=path,
+                canonical_bars_path=tmp_path / "canonical_bars.delta",
+                dataset_version="spark-current-anchor-v1",
+                instrument_ids=(),
+                timeframes=("15m",),
+                start_ts=None,
+                end_ts=None,
+                warmup_bars=0,
+            )
+            return [r.execution_margin_required_estimate for r in pit.orderBy("ts").collect()]
+
+        assert pit_margins(economics_path) == [21_000.0, 21_000.0, 23_500.0, 23_500.0]
+        assert pit_margins(None) == [None] * 4
+
+        # A narrow correction window must retain the causal prefix and also
+        # refresh later rows whose roll state depends on that correction.
         mixed_bars = bars.unionByName(
             bars.withColumn("instrument_id", F.lit("RI")).withColumn("timeframe", F.lit("1h"))
         ).unionByName(
@@ -951,7 +1095,6 @@ def test_calendar_t2_uses_sourced_last_trade_calendar_not_observed_tail():
         bars = spark.sql("""SELECT 'SBRF' instrument_id, '1d' timeframe, contract_id, CAST(label AS TIMESTAMP) ts FROM VALUES
             ('SRU6','2026-09-14 09:00:00'),('SRZ6','2026-09-14 09:00:00'),
             ('SRU6','2026-09-15 09:00:00'),('SRZ6','2026-09-15 09:00:00') AS t(contract_id,label)""")
-        import json
 
         fixture = Path(__file__).parents[1] / "fixtures/contracts/native_cf_inputs.v1.json"
         schedule = json.loads(fixture.read_text(encoding="utf-8"))["calendar_roll_schedule"]

@@ -13,6 +13,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from trading_advisor_3000.product_plane.data_plane.moex.baseline_update import (
+    margin_state_options,
     run_moex_baseline_update,
 )
 from trading_advisor_3000.product_plane.data_plane.moex.storage_roots import (
@@ -99,7 +100,13 @@ def main() -> None:
         action="store_true",
         help="Allow reusing an existing completed run_id intentionally.",
     )
+    parser.add_argument("--margin-states-path", type=Path)
+    parser.add_argument("--margin-states-sha256")
     args = parser.parse_args()
+    states = margin_state_options(
+        args.margin_states_path.resolve() if args.margin_states_path is not None else None,
+        args.margin_states_sha256,
+    )
 
     data_root = configured_moex_historical_data_root(repo_root=ROOT)
     canonical_root = data_root / CANONICAL_BASELINE_ROOT_RELATIVE_PATH
@@ -164,6 +171,7 @@ def main() -> None:
         expand_contract_chain=bool(args.expand_contract_chain),
         coverage_mode=str(args.coverage_mode),
         economics_mode=str(args.economics_mode),
+        economics_calculation_options=states,
         raw_economics_root=raw_economics_root,
         canonical_economics_root=canonical_economics_root,
         repo_root=ROOT,

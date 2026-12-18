@@ -677,8 +677,8 @@ def _write_iss_economics_raw_tables(
                 "trade_date": row_trade_date.isoformat(),
                 "assetcode": str(payload.get("ASSETCODE") or payload.get("assetcode") or ""),
                 "contract_shortname": str(payload.get("SHORTNAME") or ""),
-                "last_trade_date": payload.get("MATDATE") or payload.get("LASTTRADEDATE"),
-                "last_del_date": payload.get("MATDATE") or payload.get("LASTDELDATE"),
+                "last_trade_date": payload.get("LASTTRADEDATE"),
+                "last_del_date": payload.get("LASTDELDATE"),
                 "min_step": payload.get("MINSTEP"),
                 "lot_volume": payload.get("LOTVOLUME"),
                 "official_step_price": payload.get("STEPPRICE"),
@@ -864,23 +864,37 @@ def _write_iss_economics_raw_tables(
     }
 
 
+def margin_state_options(
+    path: object, sha256: object, *, preflight: bool = False
+) -> dict[str, object]:
+    """Bind an optional immutable input before acquiring or updating raw data."""
+    if path is None and sha256 is None:
+        return {}
+    if not isinstance(path, Path) or not path.is_absolute():
+        raise ValueError("margin_states_path must be absolute and paired with margin_states_sha256")
+    if not isinstance(sha256, str) or len(sha256) != 64 or set(sha256) - set("0123456789abcdef"):
+        raise ValueError("margin_states_sha256 must be the pinned lowercase SHA-256")
+    if preflight:
+        from trading_advisor_3000.product_plane.common.margin_policy import load_margin_packets
+
+        load_margin_packets(path, sha256)
+    return {"margin_states_path": path, "margin_states_sha256": sha256}
+
+
 def _validate_economics_options(options: Mapping[str, object]) -> None:
     allowed = {
-        "allow_calibrated_latest_margin",
-        "margin_calibration_as_of_date",
+        "margin_states_path",
+        "margin_states_sha256",
         "additional_contract_parameter_regimes",
         "contract_parameter_evidence",
     }
     if set(options) - allowed:
-        raise ValueError("unsupported baseline economics calculation options")
-    enabled = options.get("allow_calibrated_latest_margin", False)
-    as_of = options.get("margin_calibration_as_of_date")
-    if type(enabled) is not bool:
-        raise TypeError("allow_calibrated_latest_margin must be bool")
-    if as_of is not None and type(as_of) is not date:
-        raise TypeError("margin_calibration_as_of_date must be date, excluding datetime")
-    if enabled != (as_of is not None):
-        raise ValueError("margin calibration switch and exact date must be supplied together")
+        raise ValueError(
+            "unsupported baseline economics calculation options, margin calibration retired"
+        )
+    margin_state_options(
+        options.get("margin_states_path"), options.get("margin_states_sha256"), preflight=True
+    )
     validate_contract_parameter_evidence(
         options.get("additional_contract_parameter_regimes", ()),
         options.get("contract_parameter_evidence"),
@@ -1336,6 +1350,10 @@ def run_moex_baseline_update(
         joined = ", ".join(sorted(ECONOMICS_REFRESH_MODES))
         raise ValueError(f"economics_mode must be one of: {joined}")
 
+    if (economics_calculation_options or {}).get("margin_states_path") is not None and (
+        resolved_economics_mode != ECONOMICS_REFRESH_MODE_REFRESH
+    ):
+        raise ValueError("margin states require refresh economics")
     if economics_history_refresh and (
         resolved_economics_mode != ECONOMICS_REFRESH_MODE_REFRESH
         or daily_open_interest_path is None
@@ -1678,6 +1696,9 @@ def run_moex_baseline_update(
                     pending_scope_path=pending_changed_windows_path,
                 )
             except EconomicsSourceUnavailable as exc:
+                # A published snapshot cannot prove it used this specific state packet.
+                if (economics_calculation_options or {}).get("margin_states_path") is not None:
+                    raise
                 economics_report = reuse_published_economics_after_source_unavailable(
                     canonical_economics_root=canonical_economics_root,
                     evidence_dir=run_dir / "economics-refresh",

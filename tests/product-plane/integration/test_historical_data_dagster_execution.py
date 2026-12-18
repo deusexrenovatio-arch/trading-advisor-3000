@@ -60,6 +60,9 @@ def test_retained_v6_production_binding_requires_new_calculation_admission(
     accept = economics_cutover._retained_calculation_policy_matches
     assert not accept(retained)
     assert accept(active)
+    policy_name = "trading_advisor_3000.product_plane.common.margin_policy"
+    assert policy_name in active["sources"]
+    assert not accept({**active, "sources": {**active["sources"], policy_name: "0" * 64}})
 
     assert not accept(None)
     assert not accept({**retained, "model_version": "foreign"})

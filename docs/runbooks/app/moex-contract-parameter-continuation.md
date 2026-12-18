@@ -18,9 +18,10 @@ owning runner: `spark_jobs/moex_contract_economics_job.py`.
 Pass `additional_contract_parameter_regimes` as a tuple of
 `MoexContractParameterRegime`, and `contract_parameter_evidence` as
 `MoexContractParameterEvidence(bundle_id, regimes_path, dated_official_tc_path)`.
-The only admitted bundle ID is `bounded-tail-20261005-v1`. Existing calibration
-bool/date/pair guards run first. The pure tuple and byte checks run before any
-Delta source metadata, Spark factory, output directory or report write.
+The bundle described here uses `bounded-tail-20261005-v1`. The Spark runner
+rejects legacy margin calibration and validates any pinned margin evidence
+before it checks the parameter bundle. All three checks precede Delta source
+metadata reads, Spark startup and output or report writes.
 
 The contract independently pins:
 
@@ -72,15 +73,34 @@ preparation audit; this adapter does not reread or reprove those raw observation
 The report records the complete additional tuple, admitted bundle/hashes,
 prepared TableID/version, inference flag and native rule-validation profiles.
 Row source flags carry method and source-document ID. Canonical schema projection
-excludes private method columns. Money formulas/model version, zero buffer,
-eligible risk-publication history/hashes and NULL-formula unavailable quality
-retain their existing contracts. Positive official margin stays authoritative.
+excludes private method columns. Dates outside this bundle's bounds receive
+no continued regime from it.
 
-Historical margin opt-in remains separate: explicitly pair
-`allow_calibrated_latest_margin=True` with `margin_calibration_as_of_date`.
-This bundle does not manufacture official INITIALMARGIN after14August or choose
-a calibration date for the operator. Dates outside its bounds get no continued
-regime; missing required inputs still fail.
+## Margin evidence in v8
+
+Remove `allow_calibrated_latest_margin` and `margin_calibration_as_of_date`
+from job configuration. Remove their CLI equivalents
+`--allow-calibrated-latest-margin` and `--margin-calibration-as-of-date`.
+Enabling calibration or supplying a calibration date fails before Spark starts.
+
+For a refresh, follow the [MOEX margin evidence runbook](moex-margin-evidence.md#prepare-a-bounded-input).
+Pass both `--margin-states-path` and `--margin-states-sha256` to the economics
+or baseline update command. In Dagster and Python use `margin_states_path`
+(an absolute path) and `margin_states_sha256` (the approved lowercase digest
+of the exact JSONL bytes). A missing pair member or digest mismatch blocks
+the refresh. Omitting both supplies no margin evidence. When no verified
+state covers a decision, margin is unavailable. The parameter bundle alone
+cannot authorize official or estimated margin. The usual canonical completeness
+checks, including MR1, remain mandatory even with an official observation.
+
+Supply the complete packet set for the recomputed scope, including unchanged
+historical sessions. A partial input leaves missing rows unavailable, including
+previously funded sessions. Before publication compare coverage against the
+old generation and block any unexplained loss. Retain the old generation.
+
+Read `source_flags_json.margin_session_end` as the exclusive UTC end of
+margin. This is the earlier of the next open and the session close plus one
+microsecond. Price intervals remain adjacent across the overnight break.
 
 ## Delivery boundary
 
@@ -89,6 +109,6 @@ behavior. They do not prove full-dataset freshness, memory/OOM closure, source
 observation replay or primary publication. Existing runner still computes its
 full economics input and merges canonical outputs; this API adds no range filter.
 
-Source acquisition/preparation, regular evidence renewal, CLI/baseline/Dagster
-forwarding and primary promotion remain separate work through the existing route.
+Source acquisition, regular evidence renewal and primary promotion remain
+separate work through the existing route.
 Do not treat the historical artifact preparation script as a scheduled producer.

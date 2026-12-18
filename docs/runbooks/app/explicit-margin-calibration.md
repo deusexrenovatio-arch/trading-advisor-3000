@@ -1,5 +1,8 @@
 # Explicit historical margin calibration
 
+> Retired in v8. The options and calculation below document the old release.
+> Use [pinned MOEX margin evidence](moex-margin-evidence.md#prepare-a-bounded-input) for new refreshes.
+
 Change surface: product-plane. Solution class: staged; critical contour:
 `data-integration-closure`. Spark SQL owns calculation and gates; Delta owns
 materialized economics. The CLI validates and forwards typed inputs.

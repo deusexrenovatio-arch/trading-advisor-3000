@@ -105,8 +105,6 @@ def test_registered_nightly_uses_native_history_and_actual_next_day(tmp_path, mo
             "raw_moex_contract_specs": tmp_path / "prepared_contract_specs.delta",
         },
         "economics_parameter_evidence": {"bundle_id": "bounded-tail-20261010-v1"},
-        "allow_calibrated_latest_margin": True,
-        "margin_calibration_as_of_date": date(2026, 8, 14),
         "daily_open_interest_path": tmp_path / "raw_moex_daily_open_interest.delta",
         "daily_open_interest_version": 3,
     }
@@ -136,8 +134,10 @@ def test_registered_nightly_uses_native_history_and_actual_next_day(tmp_path, mo
     assert config["economics_parameter_evidence"] == kwargs["economics_parameter_evidence"]
     assert config["daily_open_interest_version"] == 3
     assert config["daily_open_interest_path"] == kwargs["daily_open_interest_path"].as_posix()
-    assert config["allow_calibrated_latest_margin"] is True
-    assert config["margin_calibration_as_of_date"] == "2026-08-14"
+    assert "allow_calibrated_latest_margin" not in config
+    assert "margin_calibration_as_of_date" not in config
+    assert "margin_states_path" not in config
+    assert "margin_states_sha256" not in config
 
     def rejected_bindings(root):
         raise ValueError("accepted history admission missing")

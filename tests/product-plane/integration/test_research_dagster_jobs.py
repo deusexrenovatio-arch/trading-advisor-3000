@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -53,6 +54,7 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
 )
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
     MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+    MOEX_MARGIN_BUFFER_POLICY_VERSION,
     moex_economics_store_contract,
 )
 from trading_advisor_3000.product_plane.data_plane.schemas import (
@@ -257,11 +259,24 @@ def _load_materialized_dataset_rows(
 
 
 def _write_contract_economics_fixture(canonical_dir: Path) -> None:
+    # Synthetic canonical input. Session close is inclusive at the last microsecond.
+    start = datetime(2026, 3, 16, tzinfo=UTC)
+    end = datetime(2026, 3, 16, 23, 45, 0, 1, tzinfo=UTC)
+    end_text = end.isoformat().replace("+00:00", "Z")
     rows = []
     for contract_id, instrument_id, quote_currency, fx_rate, step_price, margin in (
         ("BR-6.26", "BR", "USD", 95.0, 9.5, 11_500.0),
         ("Si-6.26", "Si", "RUB", 1.0, 1.0, 18_000.0),
     ):
+        observation = f"synthetic:{contract_id}:{start}:{end}:{margin}".encode()
+        interval = {
+            "start_us": int(start.timestamp()) * 1_000_000,
+            "end_us": int(end.timestamp()) * 1_000_000 + end.microsecond,
+            "amount": margin,
+            "quality": "official_initial_margin",
+            "source_hash": hashlib.sha256(observation).hexdigest(),
+        }
+        packet = json.dumps([interval], sort_keys=True, separators=(",", ":")).encode()
         rows.append(
             {
                 "contract_id": contract_id,
@@ -272,7 +287,7 @@ def _write_contract_economics_fixture(canonical_dir: Path) -> None:
                 "effective_session_date": "2026-03-16",
                 "clearing_type": "mc",
                 "effective_from_ts": "2026-03-16T00:00:00Z",
-                "effective_to_ts": None,
+                "effective_to_ts": end_text,
                 "min_step": 0.01 if instrument_id == "BR" else 1.0,
                 "lot_volume": 10.0 if instrument_id == "BR" else 1.0,
                 "quote_currency": quote_currency,
@@ -280,24 +295,29 @@ def _write_contract_economics_fixture(canonical_dir: Path) -> None:
                 "tick_value_currency": 0.1 if instrument_id == "BR" else 1.0,
                 "step_price_rub": step_price,
                 "official_step_price": step_price,
-                "official_initial_margin": margin / 1.05,
+                "official_initial_margin": margin,
                 "last_settle_price": 100.0,
                 "mr1": 0.12,
                 "radius_pct": 15.0,
                 "radius_source": "integration_fixture",
                 "margin_formula_base": margin / 1.15,
                 "margin_radius_adjusted": margin / 1.05,
-                "margin_required_no_buffer": margin / 1.05,
-                "margin_buffer_pct": 0.05,
+                "margin_required_no_buffer": margin,
+                "margin_buffer_pct": 0.0,
                 "margin_required_estimate": margin,
                 "maturity_rank": 1,
                 "days_to_expiry": 30,
                 "expiration_date": "2026-06-15",
                 "model_version": MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
-                "buffer_policy_version": "buffer-v1",
-                "model_quality": "estimated",
-                "source_flags_json": {},
-                "source_document_hashes_json": {},
+                "buffer_policy_version": MOEX_MARGIN_BUFFER_POLICY_VERSION,
+                "model_quality": "official_initial_margin",
+                "source_flags_json": {
+                    "margin_session_end": end_text,
+                    "margin_timeline": [interval],
+                },
+                "source_document_hashes_json": {
+                    "margin_states": hashlib.sha256(packet).hexdigest(),
+                },
                 "created_at": "2026-03-16T00:05:00Z",
             }
         )
@@ -2007,6 +2027,21 @@ def test_research_backtest_and_projection_jobs_materialize_research_flow(tmp_pat
     assert "research_datasets" in backtest_report["materialized_assets"]
     assert "research_strategy_rankings" in backtest_report["materialized_assets"]
     assert "research_strategy_evaluation_profiles" in backtest_report["materialized_assets"]
+    bars = read_delta_table_rows(
+        Path(backtest_report["output_paths"]["research_bar_views"]),
+        filters=[
+            ("dataset_version", "=", "dagster-stage7-v1"),
+            ("contour_id", "=", "native_tradable"),
+        ],
+    )
+    assert len(bars) == 120
+    for instrument, expected in (("BR", 11_500.0), ("Si", 18_000.0)):
+        margins = [
+            row["execution_margin_required_estimate"]
+            for row in bars
+            if row["instrument_id"] == instrument
+        ]
+        assert margins == [expected] * 60
     assert backtest_report["rows_by_table"]["research_trade_records"] > 0
     assert backtest_report["rows_by_table"]["research_order_records"] > 0
     assert backtest_report["rows_by_table"]["research_strategy_search_specs"] > 0
