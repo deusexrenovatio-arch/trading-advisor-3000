@@ -1,6 +1,6 @@
 """Build a source-only DuckDB money overlay in a *new* staging directory.
 
-Combine with the v7 application and migrated public schema before integration.
+Combine with the v8 application and migrated public schema before integration.
 The old catalog and its bindings are intentionally incompatible. No deployment,
 catalog changes, source downloads, scheduler operations or application copying.
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import io
 import json
 from pathlib import Path
@@ -64,10 +65,8 @@ CREATE TEMP TABLE final_rows AS
     lead(effective_from_ts) OVER (
       PARTITION BY contract_id,clearing_type ORDER BY effective_from_ts,economics_session_date
     ),
-    CASE WHEN margin_required_no_buffer IS NOT NULL THEN
-        coalesce(c.next_open,c.close_ts+INTERVAL 1 MICROSECOND,
-                 error('missing margin interval'))
-    END
+    CASE WHEN c.close_ts IS NOT NULL THEN coalesce(c.next_open,c.close_ts+INTERVAL 1 MICROSECOND)
+         WHEN margin_required_no_buffer IS NOT NULL THEN error('missing margin interval') END
  ) AS effective_to_ts)
  FROM combined f LEFT JOIN (
     SELECT *,lead(open_ts) OVER (PARTITION BY instrument_id ORDER BY session_date) AS next_open
@@ -77,18 +76,124 @@ CREATE TEMP TABLE final_rows AS
 """
 
 
+def install_margin_policy(db, cfg):
+    """Run the same policy for each contract/session with a pinned state packet.
+
+    The release builder embeds this function into the external driver. Neither
+    bars nor Python row scans participate in the as-of projection below.
+    """
+    import json
+    from pathlib import Path
+
+    from trading_advisor_3000.product_plane.common.margin_policy import (
+        evaluate_margin,
+        load_margin_packets,
+    )
+
+    path = cfg.get("margin_states_path")
+    pin = cfg.get("margin_states_sha256")
+    if path is not None and not Path(path).is_absolute():
+        raise ValueError("margin_states_path must be absolute inside the worker")
+    packets = load_margin_packets(Path(path) if path is not None else None, pin)
+
+    def apply_policy(row, packet):
+        state = evaluate_margin(json.loads(row), packet)
+        return json.dumps(state, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+    # Default null handling skips the Python call altogether for absent packets.
+    db.create_function("ta3000_margin_v8", apply_policy, ["VARCHAR", "VARCHAR"], "VARCHAR")
+    db.execute(
+        """CREATE TEMP TABLE margin_packets AS
+        SELECT v.contract_id, v.trade_date::DATE trade_date,
+               v.effective_session_date::DATE effective_session_date, v.packet
+        FROM unnest(?::STRUCT(contract_id VARCHAR, trade_date VARCHAR,
+                              effective_session_date VARCHAR, packet VARCHAR)[]) t(v)""",
+        [
+            [
+                dict(contract_id=c, trade_date=d, effective_session_date=s, packet=packet)
+                for (c, d, s), packet in packets.items()
+            ]
+        ],
+    )
+
+
+def scoped_economics(sql):
+    """Rebuild the requested origin days using verified intraday session clocks."""
+    for old, new in (
+        (
+            "WHERE trade_date>=(SELECT min(effective_from::DATE) FROM rules)",
+            "WHERE p.trade_date BETWEEN getvariable('scope_start') "
+            "AND getvariable('observed')::DATE "
+            "AND trade_date>=(SELECT min(effective_from::DATE) FROM rules)",
+        ),
+        (
+            "FROM history_d.canonical_session_calendar WHERE timeframe <> '1w' GROUP BY ALL",
+            """FROM (
+               SELECT instrument_id,session_date,session_open_ts,session_close_ts
+               FROM history_d.canonical_session_calendar
+               WHERE timeframe <> '1w' AND session_date<getvariable('scope_start')
+               UNION ALL
+               SELECT instrument_id,session_date,expected_open_ts,expected_close_ts
+               FROM sessions.canonical_session_intervals
+               WHERE session_date>=getvariable('scope_start')
+            ) scoped_calendar GROUP BY ALL""",
+        ),
+        (
+            "ELSE 'canonical_session_calendar' END effective_session_source",
+            "WHEN trade_date>=getvariable('scope_start') THEN 'canonical_session_intervals' "
+            "ELSE 'canonical_session_calendar' END effective_session_source",
+        ),
+    ):
+        if sql.count(old) != 1:
+            raise ValueError(f"unverified scoped economics SQL at {old!r}")
+        sql = sql.replace(old, new)
+    return sql
+
+
+# A legacy snapshot may have materialized MATDATE into last_trade_date.
+# The native history owner binds its separately captured contract description.
+SPEC_PROOF = """
+       fetched_at_utc contract_observed,execution_admissible contract_admitted,
+       coalesce(last_trade_date IS NOT NULL AND CASE
+         WHEN raw_payload_json::JSON->>'LASTTRADEDATE' IS NOT NULL
+           THEN try_cast(raw_payload_json::JSON->>'LASTTRADEDATE' AS DATE)=last_trade_date
+         ELSE source_id='moex_history_specification_enriched_staging'
+          AND sha256(enrichment_provenance_json)=source_document_hash
+          AND regexp_full_match(
+            enrichment_provenance_json::JSON->>'description_hash','[0-9a-f]{64}')
+       END,false) last_trade_verified,
+       upper(coalesce(nullif(trim(raw_payload_json::JSON->>'CURRENCYID'),''),
+                      nullif(trim(raw_payload_json::JSON->>'currencyid'),''),
+                      nullif(trim(raw_payload_json::JSON->>'quote_currency'),''))) raw_currency,
+"""
+
+
 def economics(sql):
     before = sql[: sql.index("CREATE TEMP TABLE base AS")]
+    # The release extends the diagnostic tick regime through the last observed
+    # day. Only the original dated interval can substantiate tick and currency.
+    before = replace(
+        before,
+        "SELECT * REPLACE(assetcode||",
+        "SELECT effective_to::DATE rule_valid_to,* REPLACE(assetcode||",
+    )
+    before = replace(
+        before, "r.quote_currency,fx.rate_to_rub", "r.rule_valid_to,r.quote_currency,fx.rate_to_rub"
+    )
     before = replace(
         before,
         "min_step,lot_volume,official_step_price,",
-        "fetched_at_utc contract_observed,execution_admissible contract_admitted,"
-        "min_step,lot_volume,official_step_price,",
+        SPEC_PROOF + "       min_step,lot_volume,official_step_price,",
     )
     before = replace(
         before,
         "min(session_open_ts) open_ts",
         "min(session_open_ts) open_ts,max(session_close_ts) close_ts",
+    )
+    before = replace(
+        before,
+        "FROM history_d.canonical_session_calendar GROUP BY ALL",
+        "FROM history_d.canonical_session_calendar WHERE timeframe <> '1w' GROUP BY ALL",
     )
     before = replace(
         before,
@@ -102,6 +207,23 @@ def economics(sql):
         before,
         "greatest(l.update_time,s.update_time) END available_ts",
         "greatest(l.update_time,l.fetched_at_utc,s.update_time,s.fetched_at_utc) END available_ts",
+    )
+    # Select among observations available at the cutoff first. Keep an
+    # unobserved row only for diagnostic fields when no eligible row exists.
+    # Leave ties visible to the release's one-row-per-contract guard.
+    before = replace(
+        before,
+        "ASOF LEFT JOIN daily_risk t ON t.assetcode=p.assetcode "
+        "AND p.trade_date>=t.risk_session_date",
+        """LEFT JOIN LATERAL (
+          SELECT * FROM (
+            SELECT r.*,coalesce(r.available_ts<=d.effective_from_ts,false) captured
+            FROM daily_risk r WHERE r.assetcode=p.assetcode AND r.risk_session_date<=p.trade_date
+          ) candidates
+          QUALIFY rank() OVER (
+            ORDER BY captured DESC,risk_session_date DESC,available_ts DESC NULLS LAST
+          )=1
+        ) t ON true""",
     )
     # Within known coverage only this instrument's own calendar admits source days.
     start = before.index("sessions AS (SELECT DISTINCT session_date FROM calendar)")
@@ -145,7 +267,7 @@ def approved_schedule(packet, pin):
     schedule = json.loads(data)
     plans = validate_calendar_sources(packet.parent, schedule, offset=2)
     if not plans or any("planned_roll_exit_date" not in p for p in plans):
-        raise ValueError("missing v7 roll plan")
+        raise ValueError("missing v8 roll plan")
     return plans
 
 
@@ -254,7 +376,46 @@ WITH active AS (
     )
 
 
+MARGIN_AT_FILL = """
+CASE WHEN e.model_version='moex_contract_economics_v8'
+  AND e.effective_from_ts<e.effective_to_ts
+  AND e.margin_calibration_factor IS NULL AND e.margin_calibration_rank IS NULL
+  AND e.margin_calibration_as_of_date IS NULL AND e.margin_calibration_source IS NULL
+  AND cal.session_close_ts IS NOT NULL AND v.bar_end_ts IS NOT NULL
+  AND e.effective_session_date=cal.session_date
+  AND regexp_full_match(e.source_document_hashes_json::JSON->>'margin_states','[0-9a-f]{64}')
+  AND regexp_full_match(e.source_flags_json::JSON->>'margin_session_end',
+      '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{6}Z')
+  AND try_cast(e.source_flags_json::JSON->>'margin_session_end' AS TIMESTAMPTZ)
+      <=e.effective_to_ts
+THEN list_reduce(list_transform(list_filter(
+  (e.source_flags_json::JSON->'margin_timeline')::STRUCT(
+    start_us BIGINT,end_us BIGINT,amount DOUBLE,quality VARCHAR,source_hash VARCHAR)[],
+  lambda m: CASE WHEN m.start_us<m.end_us
+    THEN epoch_us(least(v.bar_end_ts,cal.session_close_ts))>=m.start_us
+     AND epoch_us(least(v.bar_end_ts,cal.session_close_ts))<m.end_us
+    ELSE error('invalid margin bounds') END),
+  lambda m: CASE WHEN m.quality IN ('official_initial_margin','scenario_no_k')
+    AND m.start_us>=epoch_us(e.effective_from_ts) AND m.end_us<=epoch_us(e.effective_to_ts)
+    AND m.end_us<=epoch_us(try_cast(
+      e.source_flags_json::JSON->>'margin_session_end' AS TIMESTAMPTZ))
+    AND m.amount>0 AND isfinite(m.amount) AND regexp_full_match(m.source_hash,'[0-9a-f]{64}')
+    THEN m.amount ELSE error('invalid margin observation') END),
+  lambda previous,amount: CASE WHEN previous IS NULL THEN amount
+    ELSE error('ambiguous margin observation') END,NULL::DOUBLE)
+END"""
+
+
 def by_bar_end(sql, table, prefix):
+    # The bounded CF source has another e.* projection later, over cf_economics
+    # rather than the canonical table. Only change the first occurrence.
+    field = "e.margin_required_estimate"
+    if table != "canonical_bars":
+        if field + "," not in sql:
+            raise ValueError("release source drift in CF margin projection")
+        sql = sql.replace(field + ",", MARGIN_AT_FILL + " AS margin_required_estimate,", 1)
+    else:
+        sql = replace(sql, field + " AS", MARGIN_AT_FILL + " AS")
     join = f"""FROM {table} b LEFT JOIN {prefix}canonical_bar_provenance v
  ON b.contract_id=v.contract_id AND b.instrument_id=v.instrument_id
  AND b.timeframe=v.timeframe AND b.ts=v.ts
@@ -385,26 +546,36 @@ def build(source, destination, *, calendar=None, calendar_sha256=None):
     guard = "bench/resident_shared_metadata.py"
     files[guard] = replace(files[guard], OLD_CODEC, CODEC)
     driver = "bench/resident_pair_economics.py"
+    helpers = "\n".join(inspect.getsource(fn) for fn in (install_margin_policy, scoped_economics))
+    files[driver] = replace(files[driver], "out=output()", helpers + "\nout=output()")
     files[driver] = replace(
         files[driver],
-        'cfg["margin_calibration_as_of_date"]',
-        'cfg.get("margin_calibration_as_of_date")',
+        '    db.execute("SET VARIABLE calibration=?::DATE",[cfg["margin_calibration_as_of_date"]])',
+        "",
     )
     files[driver] = replace(
         files[driver],
         '    db.execute("SET VARIABLE model=',
-        '    if MOEX_CONTRACT_ECONOMICS_MODEL_VERSION!="moex_contract_economics_v7":\n'
-        '        raise ValueError("v7 application required")\n'
+        '    if MOEX_CONTRACT_ECONOMICS_MODEL_VERSION!="moex_contract_economics_v8":\n'
+        '        raise ValueError("v8 application required")\n'
+        "    install_margin_policy(db,cfg)\n"
         '    db.execute("SET VARIABLE model=',
     )
-    files[driver] = replace(files[driver], "p.trade_date=getvariable('calibration') OR ", "")
-    files[driver] = replace(files[driver], "Include the calibration only as evidence. ", "")
-    for clock in ("session", "expected"):
-        files[driver] = replace(
-            files[driver],
-            f"session_date,{clock}_open_ts FROM",
-            f"session_date,{clock}_open_ts,{clock}_close_ts FROM",
-        )
+    # Replace the pinned incremental path in full: no out-of-scope calibration source day.
+    start = files[driver].index("        # Include the calibration")
+    stop = files[driver].index('    db.execute("BEGIN")', start)
+    files[driver] = (
+        files[driver][:start] + "        sql=scoped_economics(sql)\n" + files[driver][stop:]
+    )
+    files[driver] = replace(
+        files[driver],
+        "market_rows_to_python=0,market_rows_from_python=0",
+        'margin_states_sha256=cfg.get("margin_states_sha256"),'
+        'margin_packet_rows=counts["margin_packets"],bar_rows_to_python=0',
+    )
+    files[driver] = replace(
+        files[driver], '"spec","linked","base"', '"spec","linked","base","margin_packets"'
+    )
     files[driver] = replace(files[driver], '    (out/"executed.sql").write_text(sql)', "")
     files[driver] = replace(
         files[driver],
@@ -455,7 +626,7 @@ def build(source, destination, *, calendar=None, calendar_sha256=None):
         status="BLOCKED",
         pending=[
             "rebuild resident_proof UDF for native/proof.v7.sql and validate on Linux",
-            "review v7 app binding, full calendar coverage and schema migration",
+            "review v8 app binding, dated packets, calendar coverage and schema migration",
         ],
     )
     destination.mkdir(parents=True, exist_ok=False)
