@@ -162,3 +162,65 @@ the applicable dated rules. Do not equate this estimate with exchange cash
 settlement or apply a single rounding rule across regimes.
 See the [MOEX clearing schedule](https://docshub.moex.com/docs/protocols/derivatives/plaza2/plaza2_gate_specification/spectra_overview/trading_clearing_schedule)
 and [MOEX examples](https://www.moex.com/files/4a7xfjnry1fzcxaeq5yazr7bcx#page=171).
+
+## V8 scenario margin and the v3 ledger
+
+Solution Intent: staged. Change surface: product-plane. Architecture impact:
+contract-change. This decision supersedes the v7 donor policy and v2 result
+admission above. The existing pinned price regime, simulator, native legs,
+expense accounting and ledger precision contract still apply. The owner of
+the policy is product-plane common margin policy. Data owns the source packet,
+Research owns the time join, and release packaging owns the DuckDB binding.
+
+Each immutable, SHA-256 pinned input carries a complete state for one
+contract, source session, effective session and clearing. A document hash
+binds its source evidence. Producers must supply the actual applicability
+interval, publication and capture times of every input, including a proven
+rank, normalization, last trading date and directional add-ons. Rebuilding
+a past series from a later download is a diagnostic only. Never infer
+availability from a calendar label. Require the exact dated contract and
+clearing inputs. No historical calibration, adjacent maturity or ticker
+fallback is eligible. Empty evidence leaves margin unavailable.
+
+A state activates at the latest of its start, publication and observation.
+Within each stream the latest applicable revision supersedes its predecessor
+without revival after expiry. A withdrawal suspends prior evidence. An
+unexpired applicable official observation takes priority over an estimated
+scenario. Official evidence additionally requires its own calculation clock
+and instrument binding. Values are valid in half-open intervals clipped
+to the canonical session. The source stream is responsible for emitting
+changes and withdrawals and attesting the period of validity. Do not treat
+a daily file as proof of all intraday revisions.
+
+For positive-bound linear futures compare the two adverse moves relative
+to native settlement F. With normalized spot N, risk center C, current
+market risk m, directional interest shocks i and rank add-ons a, use
+T = calendar days from effective session to last trade / 365.
+The upward move is (C + m N) exp(i_up T) - F + N a_up. The downward
+move is F - (C - m N) exp(-i_down T) + N a_down. Multiply the larger
+by STEPPRICE / MINSTEP and (1 + Radius / 100). This estimates a single
+contract at the first risk level. The [NCC principles](https://www.nationalclearingcentre.ru/catalog/0302/281)
+and [risk methodology](https://www.nationalclearingcentre.ru/catalog/0302/296)
+govern the dated assumptions. Do not infer input values from INITIALMARGIN.
+
+Preserve the daily canonical key. Carry an opening summary, the disjoint
+margin timeline in source_flags_json, and the packet digest with the source
+hashes. Spark and the staged DuckDB overlay call the same pure computation
+on contract economics, then select exactly one active amount at the actual
+execution close via native expressions. No Python scan of bars. A change
+of margin alone never splits a native price interval. Unavailable inputs
+reject monetary evaluation. The v8 model and ledger v3 distinguish new
+datasets, cache keys, rankings and result admission. Rebuild and independently
+read back the complete versioned chain before publishing. Retain the prior
+generation, application and worker as one rollback unit. This decision
+authorizes no migration, deployment or production write.
+
+
+The compiler intersects the evidence intervals and takes the maximum
+publication time and maximum capture time across every component. Its digest
+binds the scoped evidence and original clocks. Official IMTIME must precede
+or equal publication, which must precede or equal capture. A late older
+effective date cannot displace a newer known revision. Conflicting states
+at the same effective and publication instant are inadmissible. Historical
+evidence gaps are explicit. A state end is exclusive even if the contract
+economics record remains current.
