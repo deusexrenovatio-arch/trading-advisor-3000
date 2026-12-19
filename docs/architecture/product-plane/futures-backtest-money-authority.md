@@ -278,3 +278,36 @@ Revisit on evidence of contemporaneous release histories or a change to
 the v8 state contract. See rms_archive, rms_history, rms_bridge and
 rms_estimates under data_plane/moex and the corresponding test_moex_rms
 unit suites.
+
+## Intraday price-limit notices
+
+Solution Intent: staged. Change surface: product-plane. Architecture impact:
+within-contract. MOEX evidence preparation owns an optional offline join
+of reviewed outright first-level risk changes to exchange snapshots.
+This extends the diagnostic path. The v8 packet compiler remains the
+only writer of executable scenarios. Execution policy is unchanged.
+
+Pin each input. A reviewed record identifies an NCC announcement, Moscow
+session, asset, exact series names, side, new rate, bounds and separate
+publication, effectiveness and observation clocks. A dated announcement
+alone cannot date an intraday position. Join by session, asset, exchange
+series, side and exact bound on the verified tick grid. Preserve SECID
+and exchange source digest. Reject duplicates, ambiguity and cross-day
+matches. The exchange IMTIME and archive retrieval time are distinct from
+each event clock. A later receipt cannot establish earlier visibility.
+
+Use independent price-band observations without selecting on actual
+margin. Allow retrospective matching even when the publication time is
+unknown. Keep a separate as-of evidence check. Neither match confers
+trading authority. Calendar spread announcements require a different
+risk model and are excluded. Test sequential, same-side ordinary
+expansions against the observed risk increment. Require complete
+intermediate steps for the diagnostic center calculation. Never infer
+the state of an unobserved expansion in the execution timeline.
+
+Index the small notice panel by day, asset and series. Process a bounded
+exchange projection without reading bars or altering schedules. Produce
+a separate immutable report and retain unmatched facts. Withhold the
+report to roll back. Revisit this decision before automatically writing
+live state or when a time-stamped source changes the evidence contract.
+Verify against real series, masked clocks and the unchanged v8 loader.
