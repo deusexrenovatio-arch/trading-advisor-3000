@@ -168,3 +168,74 @@ directional errors and differences in contract limits.
 Rollback consists of withholding the offline candidate. Preserve all
 receipts and previous results. No migration, refresh, automatic download,
 storage change or deployment is part of these commands.
+
+## Reconcile intraday changes against ISS
+
+Use this optional, local diagnostic after reviewing the dated
+[NCC notices](https://www.nationalclearingcentre.ru/catalog/0701) and the
+[applicable methodology](https://www.nationalclearingcentre.ru/catalog/0302/296).
+Preserve the publication, source digest where available, receipt, scope
+and any limitations of an indexed copy. A matching band establishes a
+common level on a series. It cannot date an earlier trade.
+
+Prepare one reviewed fact per announcement in UTF-8 JSONL. Include every
+named outright series in bounds. Rates are fractions. Use decimal strings
+for rates and prices. Preserve the exact exchange SHORTNAME, including
+the delivery month. A contract can expire before its delivery month.
+Exclude spread announcements, changes in the concentration schedule and
+other unrelated actions. This is a reduced example from
+[NCC 104287](https://www.nationalclearingcentre.ru/catalog/0701/104287)
+showing one series for the fixture.
+
+```json
+{"day":"2026-12-18","asset":"WHEAT","url":"https://www.nationalclearingcentre.ru/catalog/0701/104287","side":"down","rate":"0.135","bounds":{"WHEAT-12.26":"9740"},"published_at":null,"effective_from":null,"observed_at":null}
+```
+
+Record independent clocks for publication, applicability and local
+observation with UTC offsets. Use null for unknowns. A date, another
+site's retrieval time or ISS IMTIME cannot fill in a missing clock.
+The example has no proven notice clocks and cannot appear in an as-of join.
+
+Prepare a separate UTF-8 CSV projection, one RFUD snapshot per contract
+per Moscow day, including contracts without an official margin value.
+Select by exchange, board, instruments and date only. Keep the original
+source SHA-256, ISS clock and quote values. Supply the actual ISS record
+receipt as observed_at. Do not copy the notice receipt into the CSV.
+
+```text
+day,asset,contract,exchange_series,source_sha256,observed_at,imtime,lowlimit,highlimit,minstep
+```
+
+The optional projection fields are isin, origin, source_id, stepprice,
+lastsettleprice, lasttradedate and lotvolume. No margin labels are allowed.
+From the isolated checkout, run on the two independently pinned files.
+
+```text
+python -m trading_advisor_3000.product_plane.data_plane.moex.rms_intraday NOTICES NOTICES_SHA256 BANDS BANDS_SHA256 REPORT [--as-of ZONED_TIMESTAMP]
+```
+
+The default view compares retrospective observations. With a cutoff,
+filter the notice clocks and snapshot receipts before matching. The
+result still cannot authorize a trade. A naive ISS IMTIME uses Moscow
+time. Match the exact day, asset, series, changed side and tick-aligned
+level. Inspect no_snapshot, missing_bound, invalid_clock, off_grid,
+different_bound and ambiguous rows individually. A different earlier
+level can reflect a prior change on the same day. Never carry it forward
+or apply a closing snapshot at the open.
+
+For isolated analysis, pass all report observations for one series and
+the separately sourced normal state to `shift_sensitivity`. Supply the
+v8 scenario fields, assetcode, contract_id and the observed futshift.
+The calculation tests a sequence from the base state. Each announced rate
+must agree with one further increment of base MR1 times FUTSHIFT divided
+by two. Require a consistent side, outward movement and ordered known
+effective times. When clocks are absent, this is a rate-order hypothesis.
+Round each center to MINSTEP using the v8 convention. Keep spot, add-ons,
+currency regime, expiry and IR fixed for the comparison. The helper uses
+the existing directional arithmetic and returns no executable packet.
+
+Freeze the amount report before joining ISS INITIALMARGIN. Report unmatched
+announcements, missing times and residuals alongside sample coverage.
+Use the [fixture and refusal tests](../../../tests/product-plane/unit/test_moex_rms_intraday.py).
+There is no scheduled loader, production write or cache invalidation.
+Withholding the report has no effect on existing v8 inputs.
