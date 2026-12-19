@@ -372,3 +372,86 @@ runs also pin the new engine and ledger code in the dataset ID. Retain the
 prior release for rollback.
 Verify with whole-contract boundaries, reversals, adverse future margin,
 the WHEAT loss sequence and independent order and trade reconciliation.
+
+## Default production research over an accepted financial generation
+
+Change surface product-plane. This supersedes the opt-in rule for the installed
+historical Research application. Strict execution and live projection retain
+their admission boundary. Published exchange observations can postdate the
+open. Backfilled rates may use a later record of the same asset. The selected
+research layer must disclose those assumptions and cannot issue orders.
+
+The accelerated single-file writer and its host guard own the original 34
+tables and primary input identity. The guarded database remains an internal
+parent. Rewriting it in place, changing native signatures, cloning nightly
+snapshots or admitting an unverified re-encoding would break its recovery
+contract. The final step of the same Dagster job owns the compact companion
+DuckDB for historical economics. The job must fail if either owner fails.
+No second scheduler or full copy of the market file. Keep the existing
+mounts and native process environment. Keep the new code read-only and
+sealed separately. The public Inspector and Research reader resolve the
+same verified pair without an opt-in flag. Hold back reads if the pair is
+missing, stale or damaged. A missing child is repairable on retry even if
+the native job has no new session.
+
+Build the first generation from the full verified parent. Materialize
+every dated economics row, bind every actual contract and bar close to
+its effective economics and record old-series exits. Reuse these bindings
+for the CF and derived-source projections where the same keys and clocks
+are proven. Keep native instrument prices and unaffected indicators.
+Use exact contract keys for native and old active contract keys for CF.
+No future quote or latest calibration multiplier. Missing inputs remain
+unavailable with explicit quality. Retain the protected source and use the
+new economics as the only public monetary owner. This is a separate
+historical policy from causal v8. It does not certify exchange clearing
+cash flows or intraday margin as known at the open.
+
+For updates, compare source histories, effective intervals and bar keys,
+refresh the affected tail, and retain only proven prior economics. No
+automatic initial rebuild on loss of state. Serialize the writer with
+the night lock. Under the selection fence, verify the expected parent and
+install the new folder atomically. Each receipt binds its parent catalog,
+release, model, input archive and checks. Preserve previous receipts and
+files for rollback. Budget disk by actual child size and remaining capacity.
+Review retention before exhaustion. Never discard historical results here.
+Rollback restores the former reader and job on the same compatible native
+head after draining. No market history reversal.
+
+Retain the native dataset identifier for bar and indicator joins. Bind the
+application cache and ledger v4 to the selected pair, and isolate result
+paths and rankings from ordinary studies. Historical projection remains
+forbidden. Verify the corrected entries, exact sizes, missing funding,
+rolls, reader, cache, late revisions, immutable publication and failure
+recovery. Revisit this decision when the native producer gains the same
+historical policy or when the source schema, clocks or contracts change.
+
+Historical valuation covers the entire native database. For this release
+the historical batch reports its supported start of 16 December 2022
+(Moscow). Retain older prices, indicator history and valuations. The
+earlier illiquid contracts have unverified holding periods. Load any
+intervening settlements from the same signed-off contract and publication,
+even if no bar traded. Never create an execution for those settlements.
+A missing rate or required margin in a held interval still fails.
+
+Admit a holiday correction only with one matching calendar opening or a
+single fully contained session with no competing intersection, maturity
+violation or date collision. Retain the source day and clearing separately
+from the actual assigned session and FX source. The frozen RMS curve may
+be carried beyond its archive with an explicit quality label. Require
+dated MR1 and Radius. Reconsider after each source refresh.
+
+Before release, compare the pinned full valuation and incremental runs
+with verify_repricing.py. Run verify_guard.py and verify_ledger_overlay.py
+on an independent application copy prepared with the ledger overlay and
+the deployment modules on its import path. Build a fresh immutable app
+with assemble_money.py from the verified native release, the frozen RMS
+archive and the ISS targets. Mask the checkout package shim using the
+signed shim folder so the native subprocess retains the original imports.
+Bootstrap only in an empty isolated store alongside the matching market
+copy. The ordinary job uses incremental mode only. Reject a newer head
+without its matching native and host approval receipts. A failed
+publication leaves the old generation intact and blocks new money reads.
+A retry against the approved head can complete a missing child. Each
+child records its actual bytes and remaining space. At 171 MiB per
+revision allow about 42 GiB per 250 new heads plus transient storage.
+Check available space before installation and monitor growth separately.
