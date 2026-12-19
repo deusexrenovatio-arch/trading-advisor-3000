@@ -239,3 +239,52 @@ announcements, missing times and residuals alongside sample coverage.
 Use the [fixture and refusal tests](../../../tests/product-plane/unit/test_moex_rms_intraday.py).
 There is no scheduled loader, production write or cache invalidation.
 Withholding the report has no effect on existing v8 inputs.
+
+## Historical Research command on a sealed release
+
+Historical reconstruction is a separate production consumer. Specify
+one instrument, start and end session dates and a strategy already in
+the registry. The strategy owns the execution clock. The default is
+ma-cross-v1 at 15m, one parameter combination and RUB 100,000. Commission
+per contract per side and slippage in ticks default to zero in the
+engine. Pass explicit values to model costs.
+
+```text
+python -B deployment/duckdb-production/historical_backtest.py --root RELEASE --receipt-sha256 APPROVED_SHA --instrument FUT_BR --start 2026-12-17 --end 2026-12-18 --commission 1 --slippage 1 --output NEW_DIRECTORY
+```
+
+RELEASE contains an independent byte copy of the selected market.duckdb
+and pack/receipt.json, pack/economics.csv and supporting provenance.
+Require a stable selected Research and Data parent, source manifest and
+DB hash, with no pending transaction or WAL. Never point at a writable
+production catalog. Use the reviewed receipt SHA in the release launcher.
+A receipt pins the database and amounts. The source artifact is prepared
+and independently checked outside the active database. Keep origin
+documents, source dates, row exclusions and checksums beside the packet.
+
+The release covers fixed dates. A nightly publication cannot silently move
+this horizon. Updating it requires a new reviewed packet, immutable reader
+release and acceptance on matching inputs. No storage switch is required.
+
+The historical consumer uses the native price and existing bar eligibility.
+It looks up the exact active contract and half-open economic interval at
+the execution close. A Saturday regime may remain valid through Monday.
+A missing or inconsistent row stops the requested slice. The recorded
+calendar decision can force an exit on the old series. The successor
+key confirms adjacency but cannot supply a fill or a price. The existing
+continuous series and its decision timestamps remain assumptions.
+
+Treat all outputs as look-ahead for margin. An ISS observation later in
+the session can determine funds earlier that session. An early curve or
+radius can be reconstructed from the first available observation of the
+same underlying. Inspect sessions.csv for the class and evidence digest.
+An exchange amount does not receive a second adjustment. Reconstructed
+amounts are estimates. No future quote, delayed calibration multiplier or
+backward interpolation of returns is used to fill a missing risk field.
+
+The command writes a new results directory with a JSON report, session
+evidence and isolated Delta ledger, stats and rankings. It uses no shared
+input cache. Keep outputs separate from causal runs and runtime queues.
+A report requires its scoped historical ledger ID. Projection is disabled.
+Rollback consists of withdrawing this launcher. Leave the prior reader,
+its immutable historical outputs, the scheduler and market selection intact.

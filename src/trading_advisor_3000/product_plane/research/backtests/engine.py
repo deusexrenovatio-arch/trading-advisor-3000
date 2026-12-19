@@ -25,15 +25,17 @@ from trading_advisor_3000.product_plane.research.strategies import StrategySpec
 
 from .money import (
     MONEY_EQUITY_MODE,
-    MONEY_MODEL_VERSION,
-    MONEY_SOURCE,
     SIZING_MODE_RISK_PER_TRADE,
     MoneyModelError,
     MoneySizingConfig,
+    current_money_model_version,
+    current_money_source,
     execution_as_of_ts,
     execution_costs,
     execution_economics_from_row,
+    is_historical_margin_run,
     prepare_money_surface,
+    require_margin_dataset,
     trade_ledger_from_vectorbt_records,
 )
 from .ranking import RankingPolicy, default_ranking_policy, score_optimizer_trial
@@ -1130,6 +1132,7 @@ def build_input_bundle(
     clock_profile: str | Mapping[str, object],
     execution_timeframe: str | None = None,
 ) -> VectorBTInputBundle:
+    require_margin_dataset(dataset_version)
     if not series_frames:
         raise ValueError("VectorBTInputBundle requires at least one series frame")
     if isinstance(clock_profile, Mapping):
@@ -1922,7 +1925,7 @@ def build_signal_surface(
             "instrument_id": columns[j][4],
             "failure_code": "BAR_ENTRY_BLOCKED",
             "failure_reason": "Entry excluded by liquidity, bar usage or contract boundary",
-            "money_source": MONEY_SOURCE,
+            "money_source": current_money_source(),
         }
         for i, j in zip(*blocked, strict=True)
     )
@@ -1953,8 +1956,8 @@ def build_signal_surface(
     )
     entries_frame = money_prepared.entries
     short_entries_frame = money_prepared.short_entries
-    diagnostics["money_model_version"] = MONEY_MODEL_VERSION
-    diagnostics["money_source"] = MONEY_SOURCE
+    diagnostics["money_model_version"] = current_money_model_version()
+    diagnostics["money_source"] = current_money_source()
     diagnostics["sizing_mode"] = config.sizing_mode
     diagnostics["equity_mode"] = MONEY_EQUITY_MODE
     rejection_events = bar_rejections + money_prepared.rejection_events
@@ -2889,7 +2892,7 @@ def _run_id(
     timeframe: str,
 ) -> str:
     return "BTRUN-" + _stable_hash(
-        f"{MONEY_MODEL_VERSION}|{search_run_id}|{window_id}|{contract_id}|{instrument_id}|{timeframe}|{column}"
+        f"{current_money_model_version()}|{search_run_id}|{window_id}|{contract_id}|{instrument_id}|{timeframe}|{column}"
     )
 
 
@@ -3005,8 +3008,8 @@ def collect_surface_rows(
             "initial_cash": config.initial_cash,
             "signal_price_space": str(signal_price_space),
             "execution_price_space": str(bundle.metadata.get("execution_price_space", "native")),
-            "money_model_version": MONEY_MODEL_VERSION,
-            "money_source": MONEY_SOURCE,
+            "money_model_version": current_money_model_version(),
+            "money_source": current_money_source(),
             "sizing_mode": config.sizing_mode,
             "equity_mode": MONEY_EQUITY_MODE,
         }
@@ -3193,7 +3196,7 @@ def collect_surface_rows(
                 "metric_snapshot_json": {
                     **event,
                     "window_id": window_id,
-                    "money_model_version": MONEY_MODEL_VERSION,
+                    "money_model_version": current_money_model_version(),
                 },
                 "created_at": created_at,
             }
@@ -3594,7 +3597,7 @@ def _optimizer_provenance_components(
     components.update(
         {
             "optimizer_engine": "optuna",
-            "money_model_version": MONEY_MODEL_VERSION,
+            "money_model_version": current_money_model_version(),
             "signal_generator": "vectorbt.SignalFactory.from_choice_func",
             "input_resolver": "mtf_input_resolver",
             "portfolio_engine": "vectorbt.Portfolio.from_signals",
@@ -3750,11 +3753,11 @@ def _run_optuna_family_search(
     ranking_policy = _optuna_ranking_policy(optimizer_policy)
     started_at = _created_at()
     search_run_id_base = "VBTSEARCH-" + _stable_hash(
-        f"{MONEY_MODEL_VERSION}|"
+        f"{current_money_model_version()}|"
         f"{backtest_batch_id}|{search_spec.family_key}|{search_spec.template_key}|optuna|{policy['n_trials']}"
     )
     optimizer_study_id = "OPTSTUDY-" + _stable_hash(
-        f"{MONEY_MODEL_VERSION}|"
+        f"{current_money_model_version()}|"
         f"{search_run_id_base}|{campaign_run_id}|{strategy_space_id}|{search_spec_id(search_spec)}"
     )
     all_split_windows = tuple(split_windows or ())
@@ -3835,7 +3838,7 @@ def _run_optuna_family_search(
         started: str,
     ) -> None:
         param_id = param_hash(_effective_search_spec_for_params(search_spec, row), row)
-        component_payload = {**components, "money_model_version": MONEY_MODEL_VERSION}
+        component_payload = {**components, "money_model_version": current_money_model_version()}
         constraint_names, constraint_values = _trial_constraints_from_components(
             component_payload,
             constraints_passed=constraints_passed,
@@ -4272,7 +4275,7 @@ def _run_optuna_family_search(
             "finished_at": _created_at(),
             "study_config_json": {
                 **policy,
-                "money_model_version": MONEY_MODEL_VERSION,
+                "money_model_version": current_money_model_version(),
                 "evaluated_param_count": len(evaluations),
                 "trial_row_count": len(optimizer_trial_rows),
                 "ask_tell_batch_size": batch_size,
@@ -4414,7 +4417,7 @@ def run_vectorbt_family_search(
         )
     all_params = _parameter_rows(search_spec)
     search_run_id_base = "VBTSEARCH-" + _stable_hash(
-        f"{MONEY_MODEL_VERSION}|"
+        f"{current_money_model_version()}|"
         f"{backtest_batch_id}|{search_spec.family_key}|{search_spec.template_key}|{len(all_params)}"
     )
     search_run_rows: list[dict[str, object]] = []
@@ -4654,6 +4657,8 @@ def project_family_candidate(
     derived_indicator_set_version: str,
     decision_lag_bars_max: int = 1,
 ) -> dict[str, object] | None:
+    if is_historical_margin_run():
+        raise ValueError("historical margin results cannot be projected")
     if decision_lag_bars_max < 0:
         raise ValueError("decision_lag_bars_max must be non-negative")
     input_series = (series,) if isinstance(series, ResearchSeriesFrame) else tuple(series)

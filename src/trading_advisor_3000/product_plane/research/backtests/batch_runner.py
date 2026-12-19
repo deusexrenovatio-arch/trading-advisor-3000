@@ -26,7 +26,7 @@ from .engine import (
     strategy_spec_to_search_spec,
 )
 from .input_requirements import loader_columns_for_search_specs
-from .money import MONEY_MODEL_VERSION
+from .money import current_money_model_version, require_margin_dataset
 from .results import backtest_store_contract, write_backtest_artifacts
 
 
@@ -164,7 +164,7 @@ class BacktestBatchRequest:
     def batch_id(self) -> str:
         payload = "|".join(
             (
-                MONEY_MODEL_VERSION,
+                current_money_model_version(),
                 self.campaign_run_id,
                 self.strategy_space_id,
                 self.dataset_version,
@@ -255,6 +255,7 @@ def run_backtest_batch(
     strategy_registry: StrategyRegistry | None = None,
     cache: ResearchFrameCache | None = None,
 ) -> dict[str, object]:
+    require_margin_dataset(request.dataset_version)
     del strategy_registry
     engine_config = engine_config or BacktestEngineConfig()
     dataset_manifest = _load_dataset_manifest(

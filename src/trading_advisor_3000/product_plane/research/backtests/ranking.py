@@ -21,7 +21,7 @@ from trading_advisor_3000.product_plane.research.strategies import (
 )
 
 from .evaluation import build_strategy_evaluation_profiles
-from .money import MONEY_MODEL_VERSION
+from .money import current_money_model_version, is_historical_margin_run
 from .results import (
     backtest_store_contract,
     require_current_money,
@@ -393,7 +393,7 @@ def score_optimizer_trial(
         )
     constraints_passed = all(value <= 0.0 for value in constraint_values)
     return {
-        "money_model_version": MONEY_MODEL_VERSION,
+        "money_model_version": current_money_model_version(),
         "value": float(score_total),
         "constraints_passed": constraints_passed,
         "constraint_names": OPTUNA_TRIAL_CONSTRAINT_NAMES,
@@ -727,7 +727,7 @@ def rank_backtest_results(
         grouped_rows.append(
             {
                 "ranking_id": "",
-                "money_model_version": MONEY_MODEL_VERSION,
+                "money_model_version": current_money_model_version(),
                 "campaign_run_id": str(first["campaign_run_id"]),
                 "backtest_run_id": representative_run_id,
                 "strategy_instance_id": str(first["strategy_instance_id"]),
@@ -922,7 +922,7 @@ def _apply_policy_scores(rows: list[dict[str, object]], *, policy: RankingPolicy
             )
         row["score_total"] = score_total
         row["robust_score"] = score_total
-        row["qualifies_for_projection"] = bool(policy_pass)
+        row["qualifies_for_projection"] = bool(policy_pass) and not is_historical_margin_run()
         row["out_of_sample_pass"] = 1 if out_of_sample_pass else 0
         row["policy_pass"] = 1 if policy_pass else 0
         row["policy_failure_reasons_json"] = tuple(failure_reasons)
@@ -1008,7 +1008,7 @@ def _assign_partition_ranks(rows: list[dict[str, object]]) -> None:
             row["ranking_id"] = "RANK-" + _stable_hash(
                 "|".join(
                     (
-                        MONEY_MODEL_VERSION,
+                        current_money_model_version(),
                         str(row["campaign_run_id"]),
                         str(row["strategy_instance_id"]),
                         str(row["contract_id"]),
