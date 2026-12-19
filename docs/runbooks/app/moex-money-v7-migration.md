@@ -4,8 +4,9 @@
 full rebuild, cutover, deployment or production operation. No in-place edits.
 Retain old data, model outputs and caches for audit. The file name keeps
 existing links stable. The compatibility boundary is now
-`moex_contract_economics_v8` with `futures_trade_ledger.v3`. Rebuild all
-dependent results, including those produced under v7 and ledger v2.
+`moex_contract_economics_v8` with `futures_trade_ledger.v4`. Rebuild all
+dependent results, including prior v3 studies where some trials could
+fail to fund new entries after closed losses.
 
 Use a complete, jointly pinned set of margin evidence for every selected
 session. Recomputed keys missing from a partial file lose funding even if they
@@ -129,7 +130,7 @@ coverage, capacity or the cutover window is insufficient.
    metadata, publication digests and physical proofs. Check all public
    tables and the native and PIT contours. Counts are planning baselines.
 4. In a separate Delta result namespace regenerate affected backtest runs,
-   ledger v3, statistics, studies, rankings, candidates, reports and derived
+   ledger v4, statistics, studies, rankings, candidates, reports and derived
    portfolio views. Keep strategy inputs fixed for comparison. Reject old
    results in current admission. Reconcile open and closed lots, costs per
    fill, cash, drawdown, margin, rejected entries and rankings. Check

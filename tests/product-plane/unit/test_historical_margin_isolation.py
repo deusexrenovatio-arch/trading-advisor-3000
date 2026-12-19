@@ -80,7 +80,7 @@ def test_only_canonical_pins_can_enable_history(version):
 
 def test_ledger_separation_context_restoration_and_foreign_receipts():
     strict = _read(STRICT)
-    assert strict.money_model_version == "futures_trade_ledger.v3"
+    assert strict.money_model_version == "futures_trade_ledger.v4"
     with pytest.raises(money.MoneyModelError, match="MONEY_MODEL_MISMATCH"):
         _read(HIST)
     with money.historical_margin_run(HIST):

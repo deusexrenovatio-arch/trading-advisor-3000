@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import product
 from time import perf_counter
@@ -26,6 +26,7 @@ from trading_advisor_3000.product_plane.research.strategies import StrategySpec
 from .money import (
     MONEY_EQUITY_MODE,
     SIZING_MODE_RISK_PER_TRADE,
+    EntryMarginExceeded,
     MoneyModelError,
     MoneySizingConfig,
     current_money_model_version,
@@ -2896,7 +2897,88 @@ def _run_id(
     )
 
 
+def _reduce_proposed_entry(
+    surface: VectorBTSignalSurfaceResult, failure: EntryMarginExceeded, col: int
+) -> VectorBTSignalSurfaceResult:
+    bar = failure.bar
+    size = surface.money_size.copy()
+    required = surface.money_margin_required.copy()
+    if not (
+        (surface.entries.iat[bar, col] or surface.short_entries.iat[bar, col])
+        and 0 <= failure.limit < size.iat[bar, col]
+    ):
+        raise failure
+    required.iat[bar, col] = failure.limit * failure.margin
+    if failure.limit:
+        size.iat[bar, col] = failure.limit
+        return replace(surface, money_size=size, money_margin_required=required)
+
+    # A rejected reversal must still flatten the previous position. VectorBT
+    # consumes a positive size on explicit exits, so retain the original size.
+    entries, shorts = surface.entries.copy(), surface.short_entries.copy()
+    exits, covers = surface.exits.copy(), surface.short_exits.copy()
+    entries.iat[bar, col] = shorts.iat[bar, col] = False
+    exits.iat[bar, col] = covers.iat[bar, col] = True
+    rejection = failure.rejection(surface.columns[col], entries.index[bar])
+    events = (*surface.money_rejection_events, rejection)
+    return replace(
+        surface,
+        entries=entries,
+        short_entries=shorts,
+        exits=exits,
+        short_exits=covers,
+        money_margin_required=required,
+        money_rejection_events=events,
+        diagnostics={**surface.diagnostics, "money_rejection_count": len(events)},
+    )
+
+
 def collect_surface_rows(
+    *,
+    portfolio: vbt.Portfolio,
+    bundle: VectorBTInputBundle,
+    surface: VectorBTSignalSurfaceResult,
+    spec: StrategyFamilySearchSpec,
+    config: BacktestEngineConfig,
+    param_lookup: Mapping[str, dict[str, object]],
+    backtest_batch_id: str,
+    campaign_run_id: str,
+    strategy_space_id: str,
+    dataset_version: str,
+    indicator_set_version: str,
+    derived_indicator_set_version: str,
+    window_id: str,
+) -> dict[str, list[dict[str, object]]]:
+    # All search routes use this boundary. Discard provisional orders and
+    # aggregates together. A holding-period breach never enters this loop.
+    last_reduced: dict[int, int] = {}
+    while True:
+        try:
+            return _collect_funded_rows(
+                portfolio=portfolio,
+                bundle=bundle,
+                surface=surface,
+                spec=spec,
+                config=config,
+                param_lookup=param_lookup,
+                backtest_batch_id=backtest_batch_id,
+                campaign_run_id=campaign_run_id,
+                strategy_space_id=strategy_space_id,
+                dataset_version=dataset_version,
+                indicator_set_version=indicator_set_version,
+                derived_indicator_set_version=derived_indicator_set_version,
+                window_id=window_id,
+            )
+        except EntryMarginExceeded as failure:
+            col = failure.column
+            if col is None or failure.bar <= last_reduced.get(col, -1):
+                raise
+            surface = _reduce_proposed_entry(surface, failure, col)
+            last_reduced[col] = failure.bar
+        portfolio = run_surface_portfolio(bundle=bundle, surface=surface, config=config)
+
+
+def _collect_funded_rows(
     *,
     portfolio: vbt.Portfolio,
     bundle: VectorBTInputBundle,

@@ -7,7 +7,7 @@ from trading_advisor_3000.product_plane.research.backtests.evaluation import (
 
 def _ranking_row(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
-        "money_model_version": "futures_trade_ledger.v3",
+        "money_model_version": "futures_trade_ledger.v4",
         "ranking_id": "RANK-1",
         "campaign_run_id": "CRUN-1",
         "backtest_run_id": "RUN-1",
@@ -48,7 +48,7 @@ def _candidate_row(**overrides: object) -> dict[str, object]:
     row: dict[str, object] = {
         "candidate_id": "CAND-1",
         "campaign_run_id": "CRUN-1",
-        "money_model_version": "futures_trade_ledger.v3",
+        "money_model_version": "futures_trade_ledger.v4",
         "ranking_id": "RANK-1",
         "backtest_run_id": "RUN-1",
         "strategy_instance_id": "SINST-1",
