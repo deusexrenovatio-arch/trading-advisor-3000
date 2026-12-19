@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import write_delta_table_rows
+
+from .money import MONEY_MODEL_VERSION
+
+
+def require_current_money(rows: Iterable[Mapping[str, object]]) -> None:
+    for row in rows:
+        if row.get("money_model_version") != MONEY_MODEL_VERSION:
+            raise ValueError(
+                f"missing or incompatible money_model_version, expected {MONEY_MODEL_VERSION}"
+            )
 
 
 @dataclass(frozen=True)
@@ -203,6 +214,8 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
                 "optimizer_visible": "bool",
                 "params_json": "json",
                 "indicator_plan_hash": "string",
+                "total_return": "double",
+                "annualized_return": "double",
                 "net_pnl": "double",
                 "sharpe": "double",
                 "sortino": "double",
@@ -455,6 +468,12 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
                 "return_on_margin": "double",
                 "tick_size": "double",
                 "tick_value": "double",
+                "tick_value_currency": "double",
+                "fx_rate_to_rub": "double",
+                "valuation_method": "string",
+                "exit_tick_value": "double",
+                "exit_tick_size": "double",
+                "peak_margin_required": "double",
                 "lot_size": "double",
                 "initial_margin": "double",
                 "notional_value": "double",
@@ -534,6 +553,7 @@ def results_store_contract() -> dict[str, dict[str, object]]:
             "partition_by": ["family_key", "timeframe"],
             "columns": {
                 "ranking_id": "string",
+                "money_model_version": "string",
                 "campaign_run_id": "string",
                 "backtest_run_id": "string",
                 "strategy_instance_id": "string",

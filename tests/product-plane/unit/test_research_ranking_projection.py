@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_rows
 from trading_advisor_3000.product_plane.research.backtests import (
+    MONEY_MODEL_VERSION,
     RankingPolicy,
     default_ranking_policy,
     rank_backtest_results,
@@ -25,6 +28,7 @@ def _run_row(
     window_id: str,
 ) -> dict[str, object]:
     return {
+        "money_model_version": MONEY_MODEL_VERSION,
         "backtest_run_id": run_id,
         "backtest_batch_id": "BTBATCH-STAGE6",
         "strategy_version": "ma-cross-v1",
@@ -59,6 +63,7 @@ def _stat_row(
     trade_count: int,
 ) -> dict[str, object]:
     return {
+        "money_model_version": MONEY_MODEL_VERSION,
         "backtest_run_id": run_id,
         "backtest_batch_id": "BTBATCH-STAGE6",
         "strategy_version": "ma-cross-v1",
@@ -83,8 +88,8 @@ def _stat_row(
         "trade_count": trade_count,
         "exposure": 0.4,
         "avg_trade_duration_bars": 3.0,
-        "fees_total": 2.0,
-        "slippage_total": 1.0,
+        "commission_total": 0.2 * trade_count,
+        "slippage_total": 0.1 * trade_count,
         "created_at": "2026-03-16T12:00:00Z",
     }
 
@@ -96,8 +101,10 @@ def _trade_row(
     pnl: float,
     entry_price: float = 100.0,
     exit_price: float = 102.0,
+    window: str = "wf-01",
 ) -> dict[str, object]:
     return {
+        "money_model_version": MONEY_MODEL_VERSION,
         "backtest_run_id": run_id,
         "backtest_batch_id": "BTBATCH-STAGE6",
         "strategy_version": "ma-cross-v1",
@@ -108,7 +115,7 @@ def _trade_row(
         "contract_id": "BR-6.26",
         "instrument_id": "BR",
         "timeframe": "15m",
-        "window_id": "wf-01",
+        "window_id": window,
         "trade_id": trade_id,
         "position_id": 1,
         "direction": "long",
@@ -117,6 +124,15 @@ def _trade_row(
         "exit_ts": "2026-03-16T09:45:00Z",
         "entry_price": entry_price,
         "exit_price": exit_price,
+        "qty": 1.0,
+        "gross_pnl": pnl + 0.3,
+        "commission": 0.2,
+        "slippage": 0.1,
+        "net_pnl": pnl,
+        "tick_size": 1.0,
+        "tick_value": 1.0,
+        "exit_tick_size": 1.0,
+        "exit_tick_value": 1.0,
         "size": 1.0,
         "pnl": pnl,
         "return": pnl / entry_price,
@@ -139,10 +155,58 @@ def test_default_ranking_policy_is_declared_for_stage6() -> None:
     assert policy.min_slippage_score == 0.60
 
 
+def _cash_trade(net, fee, slippage):
+    return dict(
+        money_model_version=MONEY_MODEL_VERSION,
+        status="closed",
+        qty=1,
+        tick_size=1,
+        tick_value=1,
+        exit_tick_size=1,
+        exit_tick_value=1,
+        commission=fee,
+        slippage=slippage,
+        gross_pnl=net + fee + slippage,
+        net_pnl=net,
+        entry_price=100,
+        exit_price=100 + net + fee + slippage,
+    )
+
+
+@pytest.mark.parametrize("defect", ["missing_fee", "lost_trade", "wrong_sum"])
+def test_optimizer_rejects_incomplete_cash_ledger(defect):
+    param = dict(
+        money_model_version=MONEY_MODEL_VERSION,
+        trade_count=1,
+        net_pnl=100,
+        total_return=0.001,
+        annualized_return=0.25,
+        max_drawdown=0,
+        profit_factor=None,
+        win_rate=1,
+        avg_trade=100,
+        turnover=1,
+        fees_paid=1,
+        slippage_paid=2,
+    )
+    if defect == "missing_fee":
+        del param["fees_paid"]
+    with pytest.raises(ValueError, match="ledger"):
+        score_optimizer_trial(
+            param_rows=[param],
+            trade_rows=[]
+            if defect == "lost_trade"
+            else [_cash_trade(99 if defect == "wrong_sum" else 100, 1, 2)],
+        )
+
+
 def test_optimizer_objective_components_keep_raw_strategy_metrics() -> None:
     scored = score_optimizer_trial(
         param_rows=[
             {
+                "money_model_version": MONEY_MODEL_VERSION,
+                "total_return": 0.00012,
+                "annualized_return": 0.03,
                 "net_pnl": 12.0,
                 "trade_count": 3,
                 "max_drawdown": 0.08,
@@ -154,6 +218,9 @@ def test_optimizer_objective_components_keep_raw_strategy_metrics() -> None:
                 "slippage_paid": 0.5,
             },
             {
+                "money_model_version": MONEY_MODEL_VERSION,
+                "total_return": 0.00008,
+                "annualized_return": 0.02,
                 "net_pnl": 8.0,
                 "trade_count": 2,
                 "max_drawdown": 0.10,
@@ -166,22 +233,14 @@ def test_optimizer_objective_components_keep_raw_strategy_metrics() -> None:
             },
         ],
         trade_rows=[
-            {
-                "entry_price": 100.0,
-                "exit_price": 103.0,
-                "qty": 1.0,
-                "gross_pnl": 3.2,
-                "net_pnl": 3.0,
-                "commission": 0.2,
-            },
-            {
-                "entry_price": 104.0,
-                "exit_price": 106.5,
-                "qty": 1.0,
-                "gross_pnl": 2.7,
-                "net_pnl": 2.5,
-                "commission": 0.2,
-            },
+            _cash_trade(*args)
+            for args in [
+                (5, 0.5, 0.25),
+                (9, 0.5, 0.25),
+                (-2, 0.5, 0),
+                (12, 0.5, 0.2),
+                (-4, 0.5, 0.2),
+            ]
         ],
         policy=RankingPolicy(
             policy_id="objective-components-test",
@@ -196,10 +255,10 @@ def test_optimizer_objective_components_keep_raw_strategy_metrics() -> None:
     )
 
     assert scored["net_pnl_total"] == 20.0
-    assert scored["total_return_mean"] == 0.1
+    assert scored["total_return_mean"] == pytest.approx(0.0001)
     assert scored["profit_factor_mean"] == 1.5
-    assert scored["trade_net_pnl_total"] == 5.5
-    assert scored["trade_commission_total"] == 0.4
+    assert scored["trade_net_pnl_total"] == 20.0
+    assert scored["trade_commission_total"] == 2.5
     assert scored["policy_metric_vector"]["total_return"] > 0.0
 
 
@@ -207,23 +266,21 @@ def test_optimizer_objective_rejects_single_fold_when_policy_requires_more() -> 
     scored = score_optimizer_trial(
         param_rows=[
             {
+                "money_model_version": MONEY_MODEL_VERSION,
+                "total_return": 0.00012,
+                "annualized_return": 0.03,
                 "net_pnl": 12.0,
                 "trade_count": 3,
                 "max_drawdown": 0.08,
                 "profit_factor": 1.7,
                 "win_rate": 0.62,
+                "fees_paid": 1.5,
+                "slippage_paid": 0.5,
+                "turnover": 0.3,
+                "avg_trade": 4.0,
             }
         ],
-        trade_rows=[
-            {
-                "entry_price": 100.0,
-                "exit_price": 103.0,
-                "qty": 1.0,
-                "gross_pnl": 3.2,
-                "net_pnl": 3.0,
-                "commission": 0.2,
-            },
-        ],
+        trade_rows=[_cash_trade(*args) for args in [(5, 0.5, 0.25), (9, 0.5, 0.25), (-2, 0.5, 0)]],
         policy=RankingPolicy(
             policy_id="fold-count-test",
             metric_order=("total_return", "profit_factor", "max_drawdown"),
@@ -345,20 +402,30 @@ def test_ranking_orders_robust_parameter_sets_and_marks_weak_ones() -> None:
         ),
     ]
     trade_rows = [
+        _trade_row(run_id="RUN-A-1", trade_id="TRD-A0", pnl=-10.0),
+        _trade_row(window="wf-02", run_id="RUN-A-2", trade_id="TRD-A5", pnl=-10.0),
+        _trade_row(window="wf-02", run_id="RUN-A-2", trade_id="TRD-A6", pnl=-15.0),
+        _trade_row(run_id="RUN-C-1", trade_id="TRD-C5", pnl=-10.0),
+        _trade_row(window="wf-02", run_id="RUN-C-2", trade_id="TRD-C6", pnl=-10.0),
         _trade_row(run_id="RUN-A-1", trade_id="TRD-A1", pnl=120.0),
         _trade_row(run_id="RUN-A-1", trade_id="TRD-A2", pnl=80.0),
-        _trade_row(run_id="RUN-A-2", trade_id="TRD-A3", pnl=70.0),
-        _trade_row(run_id="RUN-A-2", trade_id="TRD-A4", pnl=65.0),
+        _trade_row(window="wf-02", run_id="RUN-A-2", trade_id="TRD-A3", pnl=70.0),
+        _trade_row(window="wf-02", run_id="RUN-A-2", trade_id="TRD-A4", pnl=65.0),
         _trade_row(
             run_id="RUN-B-1", trade_id="TRD-B1", pnl=-40.0, entry_price=100.0, exit_price=99.2
         ),
         _trade_row(
-            run_id="RUN-B-2", trade_id="TRD-B2", pnl=5.0, entry_price=100.0, exit_price=100.1
+            window="wf-02",
+            run_id="RUN-B-2",
+            trade_id="TRD-B2",
+            pnl=5.0,
+            entry_price=100.0,
+            exit_price=100.1,
         ),
         _trade_row(run_id="RUN-C-1", trade_id="TRD-C1", pnl=90.0),
         _trade_row(run_id="RUN-C-1", trade_id="TRD-C2", pnl=70.0),
-        _trade_row(run_id="RUN-C-2", trade_id="TRD-C3", pnl=60.0),
-        _trade_row(run_id="RUN-C-2", trade_id="TRD-C4", pnl=55.0),
+        _trade_row(window="wf-02", run_id="RUN-C-2", trade_id="TRD-C3", pnl=60.0),
+        _trade_row(window="wf-02", run_id="RUN-C-2", trade_id="TRD-C4", pnl=55.0),
     ]
     policy = RankingPolicy(
         policy_id="stage6-test-policy",
@@ -420,11 +487,14 @@ def test_ranking_blocks_projection_when_fold_count_is_too_low() -> None:
         run_rows=run_rows,
         stat_rows=stat_rows,
         trade_rows=[
+            _trade_row(run_id="RUN-FOLD-1", trade_id="TRD-F2", pnl=-5),
+            _trade_row(run_id="RUN-FOLD-1", trade_id="TRD-F3", pnl=25),
             {
                 **_trade_row(run_id="RUN-FOLD-1", trade_id="TRD-F1", pnl=90.0),
+                "money_model_version": MONEY_MODEL_VERSION,
                 "net_pnl": 90.0,
                 "qty": 1.0,
-            }
+            },
         ],
         policy=RankingPolicy(
             policy_id="fold-count-ranking-test",
@@ -471,7 +541,10 @@ def test_ranking_writes_strategy_evaluation_profile_artifact(tmp_path: Path) -> 
                 trade_count=3,
             )
         ],
-        trade_rows=[_trade_row(run_id="RUN-ACCEPT-1", trade_id="TRD-ACCEPT-1", pnl=90.0)],
+        trade_rows=[
+            _trade_row(run_id="RUN-ACCEPT-1", trade_id=f"TRD-ACCEPT-{i}", pnl=30.0)
+            for i in range(3)
+        ],
         policy=RankingPolicy(
             policy_id="acceptance-artifact-test",
             metric_order=("total_return", "profit_factor", "max_drawdown"),
@@ -510,7 +583,7 @@ def test_ranking_trade_stress_uses_composite_run_identity_when_run_ids_repeat() 
         sharpe=1.2,
         profit_factor=1.8,
         max_drawdown=0.08,
-        trade_count=2,
+        trade_count=1,
     )
     other_stat = {
         **base_stat,
@@ -596,6 +669,11 @@ def test_metric_order_really_changes_ranking_priority() -> None:
         ),
     ]
     trade_rows = [
+        *[
+            _trade_row(run_id=f"RUN-R-{i}", trade_id=f"R-{i}-{j}", pnl=5)
+            for i in (1, 2)
+            for j in (1, 2)
+        ],
         _trade_row(run_id="RUN-R-1", trade_id="TRD-R1", pnl=70.0),
         _trade_row(run_id="RUN-R-2", trade_id="TRD-R2", pnl=60.0),
     ]
@@ -685,9 +763,12 @@ def test_ranking_keeps_family_first_survivors_before_cross_family_selection() ->
         stat_rows=stat_rows,
         trade_rows=[
             _trade_row(
-                run_id=row["backtest_run_id"], trade_id=f"TRD-{row['backtest_run_id']}", pnl=50.0
+                run_id=row["backtest_run_id"],
+                trade_id=f"TRD-{row['backtest_run_id']}-{part}",
+                pnl=12.5,
             )
             for row in run_rows
+            for part in range(4)
         ],
         policy=RankingPolicy(
             policy_id="family-first-test",
@@ -787,6 +868,7 @@ def test_projection_can_select_accepted_optuna_trials_without_strategy_ranking_r
                 "family_key": "ma_cross",
                 "template_key": "ma_cross",
                 "study_config_json": {
+                    "money_model_version": MONEY_MODEL_VERSION,
                     "selection_owner": "optuna.study",
                     "ranking_policy": {"policy_id": "research_screen_strict_v1"},
                 },
@@ -806,6 +888,7 @@ def test_projection_can_select_accepted_optuna_trials_without_strategy_ranking_r
                 "objective_components_json": {
                     "objective_score": 0.70,
                     "score_total": 0.72,
+                    "money_model_version": MONEY_MODEL_VERSION,
                     "selection_owner": "optuna.study",
                     "constraint_names": ("min_trade_count",),
                     "constraint_values": (-2.0,),
@@ -824,6 +907,7 @@ def test_projection_can_select_accepted_optuna_trials_without_strategy_ranking_r
                 "objective_components_json": {
                     "objective_score": 0.91,
                     "score_total": 0.91,
+                    "money_model_version": MONEY_MODEL_VERSION,
                     "selection_owner": "optuna.study",
                     "constraint_names": ("slippage_sensitivity",),
                     "constraint_values": (0.45,),
@@ -857,3 +941,94 @@ def test_projection_can_select_accepted_optuna_trials_without_strategy_ranking_r
         "slow_window": 20,
     }
     assert selected[0]["rank_reason_json"]["selection_owner"] == "optuna.study"
+
+
+@pytest.mark.parametrize("old", [None, "futures_trade_ledger.v1"])
+def test_obsolete_money_cannot_enter_ranking_optimizer_or_evaluation(old) -> None:
+    from trading_advisor_3000.product_plane.research.backtests.evaluation import (
+        build_strategy_evaluation_profiles,
+    )
+
+    stale = {} if old is None else {"money_model_version": old}
+    current = {"money_model_version": MONEY_MODEL_VERSION}
+    with pytest.raises(ValueError, match="money_model_version"):
+        rank_backtest_results(run_rows=[current], stat_rows=[current], trade_rows=[stale])
+    with pytest.raises(ValueError, match="money_model_version"):
+        score_optimizer_trial(param_rows=[stale], trade_rows=[])
+    with pytest.raises(ValueError, match="money_model_version"):
+        build_strategy_evaluation_profiles(ranking_rows=[stale])
+    with pytest.raises(ValueError, match="money_model_version"):
+        _optimizer_selection_rows(
+            {
+                "research_optimizer_studies": [{"study_config_json": stale}],
+                "research_optimizer_trials": [{}],
+                "research_backtest_runs": [current],
+            }
+        )
+
+
+@pytest.mark.parametrize(("status", "expected"), [("closed", 49.6), ("open", 90.0)])
+def test_stress_cash_charges_only_filled_sides_at_native_ruble_notional(status, expected):
+    from trading_advisor_3000.product_plane.research.backtests.ranking import _trade_stress
+
+    # 2 contracts, 50k RUB entry and 20.2k exit each. 10 bps = 0.001.
+    trade = dict(
+        status=status,
+        net_pnl=190,
+        qty=2,
+        entry_price=100,
+        exit_price=101,
+        tick_size=0.1,
+        tick_value=50,
+        exit_tick_size=0.2,
+        exit_tick_value=40,
+    )
+    stressed, _ = _trade_stress([trade], extra_slippage_bps=10)
+    assert stressed == pytest.approx(expected)
+
+
+def test_no_losses_do_not_turn_profit_in_rubles_into_a_ratio():
+    scored = score_optimizer_trial(
+        param_rows=[
+            dict(
+                net_pnl=180,
+                total_return=0.0018,
+                annualized_return=0.45,
+                profit_factor=None,
+                money_model_version=MONEY_MODEL_VERSION,
+                trade_count=1,
+                max_drawdown=0,
+                win_rate=1,
+                avg_trade=180,
+                turnover=1,
+                fees_paid=1,
+                slippage_paid=2,
+            )
+        ],
+        trade_rows=[_cash_trade(180, 1, 2)],
+    )
+    assert scored["profit_factor_mean"] is None
+    assert scored["policy_metric_vector"]["profit_factor"] == 0.0
+
+
+def test_ranking_rejects_missing_trade_even_when_slippage_gate_disabled():
+    run = _run_row(run_id="R", params_hash="P", params_json={}, window_id="wf-01")
+    stats = _stat_row(
+        run_id="R",
+        params_hash="P",
+        window_id="wf-01",
+        total_return=0.1,
+        sharpe=1,
+        profit_factor=2,
+        max_drawdown=0.05,
+        trade_count=1,
+    )
+    with pytest.raises(ValueError, match="ledger"):
+        rank_backtest_results(
+            run_rows=[run],
+            stat_rows=[stats],
+            trade_rows=[],
+            policy=RankingPolicy(
+                policy_id="no-stress", metric_order=("total_return",), min_slippage_score=0
+            ),
+        )
