@@ -81,7 +81,7 @@ def _contract_economics_row(
     economics_session_date: str = "2026-07-10",
     effective_session_date: str = "2026-07-11",
     effective_from_ts: str = "2026-07-11T06:00:00Z",
-    effective_to_ts: str | None = None,
+    effective_to_ts: str | None = "2026-07-13T06:00:00Z",
     fx_rate_to_rub: float = 1.0,
 ) -> dict[str, object]:
     return {
@@ -128,7 +128,7 @@ def _write_contract_economics_table(
     economics_session_date: str = "2026-07-10",
     effective_session_date: str = "2026-07-11",
     effective_from_ts: str = "2026-07-11T06:00:00Z",
-    effective_to_ts: str | None = None,
+    effective_to_ts: str | None = "2026-07-13T06:00:00Z",
     invalid_contract_id: str | None = None,
     additional_rows: tuple[dict[str, object], ...] = (),
 ) -> None:
@@ -759,7 +759,7 @@ def test_baseline_update_reuses_covered_published_economics_when_source_is_tempo
         "effective_to_ts",
     ),
     [
-        (("BRM6", "SiU6"), None, ["SiU6"], {}, "SiU6", "2026-07-11", None),
+        (("BRM6", "SiU6"), None, ["SiU6"], {}, "SiU6", "2026-07-11", "2026-07-13T06:00:00Z"),
         (
             ("BRM6",),
             "BRM6",
@@ -767,7 +767,7 @@ def test_baseline_update_reuses_covered_published_economics_when_source_is_tempo
             {"BRM6": ["fx_rate_to_rub"]},
             "BRM6",
             "2026-07-11",
-            None,
+            "2026-07-13T06:00:00Z",
         ),
         (
             ("BRM6",),
@@ -3337,6 +3337,85 @@ def test_reuse_rejects_old_models_and_out_of_session_calibration(
     assert (coverage["status"] == "PASS") is accepted
 
 
+@pytest.mark.parametrize(
+    "source,end,expected",
+    [
+        ("calendar_day_fallback", "2026-07-13T06:00:00Z", "effective_session_source"),
+        ("calendar_gap_fallback", "2026-07-13T06:00:00Z", "effective_session_source"),
+        (None, "2026-07-13T06:00:00Z", "effective_session_source"),
+        ("canonical_session_calendar", None, "effective_to_ts"),
+    ],
+)
+def test_official_margin_reuse_requires_verified_calendar(tmp_path, source, end, expected):
+    from trading_advisor_3000.product_plane.data_plane.moex.economics_reuse import (
+        _published_contract_economics_coverage,
+    )
+
+    row = _contract_economics_row("BRM6", effective_to_ts=end)
+    flags = json.loads(row["source_flags_json"])
+    flags["effective_session_source"] = source
+    row["source_flags_json"] = json.dumps(flags)
+    _write_contract_economics_table(
+        tmp_path / "canonical_contract_economics.delta", contract_ids=(), additional_rows=(row,)
+    )
+    coverage = _published_contract_economics_coverage(
+        canonical_economics_root=tmp_path,
+        source_error=baseline_module.EconomicsSourceUnavailable(
+            target_session_date="2026-07-11",
+            required_contract_ids=("BRM6",),
+            missing_sources=("rms_limits",),
+        ),
+    )
+    assert coverage["status"] != "PASS"
+    assert coverage["invalid_contracts"]["BRM6"] == [expected]
+
+
+@pytest.mark.parametrize(
+    "published,received,accepted",
+    [
+        ("2026-07-10T18:00:00Z", "2026-07-11T06:00:00Z", True),
+        ("2026-07-10T18:00:00Z", "2026-07-11T06:00:01Z", False),
+        ("2026-07-10T18:00:00Z", "2026-07-10T17:59:59Z", False),
+        ("2026-07-10T18:00:00Z", None, False),
+        (None, "2026-07-10T18:00:01Z", False),
+    ],
+)
+@pytest.mark.parametrize("calibrated", [False, True])
+def test_reuse_requires_timely_fx_capture(tmp_path, published, received, accepted, calibrated):
+    from trading_advisor_3000.product_plane.data_plane.moex.economics_reuse import (
+        _published_contract_economics_coverage,
+    )
+
+    row = _contract_economics_row("BRM6", fx_rate_to_rub=90.0)
+    row["quote_currency"] = "USD"
+    if calibrated:
+        row.update(
+            official_initial_margin=None,
+            model_quality="calibrated_asset_rank",
+            margin_calibration_factor=2.0,
+            margin_calibration_as_of_date="2026-07-10",
+            margin_calibration_source="latest_official_asset_rank",
+            maturity_rank=1,
+            margin_calibration_rank=1,
+            margin_radius_adjusted=500.0,
+        )
+    flags = json.loads(row["source_flags_json"])
+    flags.update(fx_available_ts=published, fx_capture_ts=received)
+    row["source_flags_json"] = json.dumps(flags)
+    _write_contract_economics_table(
+        tmp_path / "canonical_contract_economics.delta", contract_ids=(), additional_rows=(row,)
+    )
+    coverage = _published_contract_economics_coverage(
+        canonical_economics_root=tmp_path,
+        source_error=baseline_module.EconomicsSourceUnavailable(
+            target_session_date="2026-07-11",
+            required_contract_ids=("BRM6",),
+            missing_sources=("indicative_fx",),
+        ),
+    )
+    assert (coverage["status"] == "PASS") is accepted
+
+
 @pytest.mark.parametrize("problem", ["stale", "ambiguous"])
 def test_economics_scoped_reuse_retains_quality_rejection(tmp_path, problem):
     from trading_advisor_3000.product_plane.data_plane.moex.economics_reuse import (
@@ -3350,7 +3429,10 @@ def test_economics_scoped_reuse_retains_quality_rejection(tmp_path, problem):
         else ()
     )
     _write_contract_economics_table(
-        root / "canonical_contract_economics.delta", contract_ids=("BRM6",), additional_rows=extra
+        root / "canonical_contract_economics.delta",
+        contract_ids=("BRM6",),
+        effective_to_ts="2026-07-16T06:00:00Z",
+        additional_rows=extra,
     )
     error = baseline_module.EconomicsSourceUnavailable(
         target_session_date="2026-07-15" if problem == "stale" else "2026-07-11",

@@ -34,6 +34,26 @@ Reject changed pins. Never infer the loaded application from checkout HEAD.
    calendar and retrospective IMTIME sample cannot admit backtests.
    Validate the eligible share and unavailable reasons before proceeding.
 
+## Admission when source history has been replaced
+
+For each FX, risk and contract observation retain original capture time,
+publication time and document hash. The current refresh may replace all
+observations for a source date. Before activation preserve version history
+in a separate, append-only capture archive or verify equivalently immutable
+source pins. Detect changed or missing documents on re-fetch. Never attach a
+late revision to an earlier decision based only on the timestamp inside it.
+Recover earlier primary documents only with proven acquisition provenance.
+Where that is impossible, mark the period unavailable for execution and
+publish coverage by session. Late indicative fixes can still describe
+Research bars. They cannot supply execution margin or validate an open
+position. Rehearse this with both retained revisions and a replaced raw day.
+Keep the earlier snapshot and outputs intact in either case.
+
+Use instrument-specific session coverage. Check official and calibrated
+margin expiration independently of whether a successor is present. Audit
+admission of any official weekend reuse against the existing validated
+interval. Do not extend an interval from an assumed trading day.
+
 ## Sizing and rehearsal
 
 Revision 10 was 8,874,897,408 bytes (8.27 GiB). The initial **additional**

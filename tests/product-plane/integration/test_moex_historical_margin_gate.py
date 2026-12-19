@@ -30,6 +30,7 @@ def _source(spark, *, later_official=False):
         "CAST(NULL AS TIMESTAMP) AS effective_to_ts, "
         "date_add(CAST(day AS DATE), 1) AS effective_session_date, "
         "CAST(day AS TIMESTAMP) + INTERVAL 19 HOURS AS __contract_available_ts, "
+        "CAST(day AS TIMESTAMP) + INTERVAL 19 HOURS AS __fx_capture_ts, "
         "CAST(day AS TIMESTAMP) + INTERVAL 20 HOURS AS __formula_available_ts, "
         "DATE '2026-12-15' AS expiration_date, 'USD' AS quote_currency, "
         "official AS official_initial_margin, 'mc' AS clearing_type, "
@@ -108,6 +109,8 @@ def test_margin_is_invariant_to_future_go_and_excludes_expired_inputs(spark):
         assert row.margin_required_estimate is None
 
     invalid = {
+        "unknown_fx": ("__fx_capture_ts", None),
+        "late_fx": ("__fx_capture_ts", "2026-08-15 00:01:00"),
         "late_document": ("__contract_available_ts", "2026-08-15 00:00:01"),
         "unknown_publication": ("__contract_available_ts", None),
         "late_formula": ("__formula_available_ts", "2026-08-15 00:01:00"),
@@ -156,6 +159,35 @@ def test_explicit_calibration_missing_exact_date_fails_closed(spark):
     assert tail.model_quality == "unavailable"
     with pytest.raises(RuntimeError, match="CALIBRATED_INITIALMARGIN=1"):
         _gate(frame, absent)
+
+
+def test_official_requires_verified_session_interval(spark):
+    from pyspark.sql import functions as F
+
+    cases = spark.sql(
+        "SELECT * FROM VALUES "
+        "('day', 'calendar_day_fallback', true), "
+        "('gap', 'calendar_gap_fallback', true), "
+        "('open', 'canonical_session_calendar', false), "
+        "('known', 'canonical_session_calendar', true) "
+        "AS cases(scenario, provenance, closed)"
+    )
+    frame = (
+        _source(spark)
+        .where("contract_id='BR_ONE'")
+        .crossJoin(cases)
+        .withColumn("assetcode", F.col("scenario"))
+        .withColumn("effective_session_source", F.col("provenance"))
+        .withColumn("__session_end", F.when(F.col("closed"), F.col("__session_end")))
+    )
+    rows = {r.scenario: r for r in _with_latest_margin_calibration(frame).collect()}
+    assert rows["known"].official_initial_margin == 200.0
+    assert rows["known"].margin_required_estimate == 200.0
+    assert rows["known"].effective_to_ts == rows["known"]["__session_end"]
+    for case in ("day", "gap", "open"):
+        assert rows[case].official_initial_margin is None, case
+        assert rows[case].margin_required_estimate is None, case
+        assert rows[case].model_quality == "unavailable", case
 
 
 def test_latest_official_margin_is_required_by_default(spark):

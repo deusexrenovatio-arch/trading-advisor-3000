@@ -121,20 +121,35 @@ def _reuse_margin_errors(row, session):
         flags = {}
     cutoff = _try_parse_utc_timestamp(row["effective_from_ts"])
     quality = row["model_quality"]
+    if not isinstance(flags, dict):
+        flags = {}
     required = ["contract_available_ts"]
+    currency = str(row["quote_currency"] or "").strip().upper()
+    if not currency:
+        errors.append("quote_currency")
+    elif currency != "RUB":
+        fixing = _try_parse_utc_timestamp(flags.get("fx_available_ts"))
+        captured = _try_parse_utc_timestamp(flags.get("fx_capture_ts"))
+        if not (fixing and captured and cutoff and fixing <= captured <= cutoff):
+            errors.append("fx_capture_ts")
+    calendar = flags.get("effective_session_source")
+    if calendar != "canonical_session_calendar":
+        errors.append("effective_session_source")
+    if _try_parse_utc_timestamp(row["effective_to_ts"]) is None:
+        errors.append("effective_to_ts")
     if quality == "official_initial_margin":
         if row["official_initial_margin"] != row["margin_required_estimate"]:
             errors.append("official_initial_margin")
     elif quality in ("calibrated_asset_rank", "calibrated_nearest_rank"):
-        required.extend(("fx_available_ts", "risk_available_from_ts"))
+        required.append("risk_available_from_ts")
+        if currency == "RUB":
+            required.append("fx_available_ts")
         rank = row["margin_calibration_rank"]
         exact = rank == row["maturity_rank"]
         factor = row["margin_calibration_factor"]
         formula = row["margin_radius_adjusted"]
         if not (
-            isinstance(flags, dict)
-            and flags.get("effective_session_source") == "canonical_session_calendar"
-            and row["clearing_type"] == "mc"
+            row["clearing_type"] == "mc"
             and str(row["effective_session_date"])[:10] == session.isoformat()
             and row["margin_calibration_as_of_date"] == row["economics_session_date"]
             and rank
@@ -152,7 +167,7 @@ def _reuse_margin_errors(row, session):
     else:
         errors.append("model_quality")
     for key in required:
-        published = _try_parse_utc_timestamp(flags.get(key)) if isinstance(flags, dict) else None
+        published = _try_parse_utc_timestamp(flags.get(key))
         if not published or not cutoff or published > cutoff:
             errors.append(key)
     return errors
@@ -210,6 +225,7 @@ def _published_contract_economics_coverage(
             "effective_from_ts",
             "effective_to_ts",
             *REQUIRED_POSITIVE_FIELDS,
+            "quote_currency",
             "model_quality",
             "model_version",
             "buffer_policy_version",
