@@ -88,7 +88,7 @@ def test_three_independent_legs_exclude_both_gaps_and_reconcile_costs(direction,
         for bar in range(3):
             metadata.append(
                 dict(
-                    economics_model_version="moex_contract_economics_v7",
+                    economics_model_version="moex_contract_economics_v8",
                     economics_effective_from_ts="2026-12-15T03:50:00Z",
                     active_contract_id=contract,
                     roll_epoch=i,

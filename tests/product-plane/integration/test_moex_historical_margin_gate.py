@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from datetime import date
+import hashlib
+import json
+import math
+from datetime import datetime
 
 import pytest
 
 from trading_advisor_3000.spark_jobs.canonical_bars_job import _create_spark_session
 from trading_advisor_3000.spark_jobs.moex_contract_economics_job import (
     _fail_closed_on_missing_inputs,
-    _with_latest_margin_calibration,
+    _margin_report,
+    _with_margin_policy,
 )
-
-CALIBRATION_DATE = date(2026, 8, 14)
 
 
 @pytest.fixture(scope="module")
@@ -37,7 +39,10 @@ def _source(spark, *, later_official=False):
         "'canonical_session_calendar' AS effective_session_source, "
         "CAST(day AS TIMESTAMP) + INTERVAL 2 DAYS AS __session_end, "
         "1D AS min_step, 1D AS lot_volume, 1D AS fx_rate_to_rub, "
-        "1D AS mr1, 1D AS last_settle_price, 1D AS step_price_rub, "
+        "0.18D AS mr1, 100D AS last_settle_price, 1D AS step_price_rub, "
+        "CAST(day AS TIMESTAMP) + INTERVAL 19 HOURS AS __fx_available_ts, "
+        "TRUE AS __execution_admitted, 15D AS radius_pct, 'source' AS radius_source, "
+        "'{}' AS source_flags_json, '{}' AS source_document_hashes_json, "
         "1D AS official_step_price FROM VALUES "
         "('BR_ONE', '2026-08-14', 'BR', 1, 100D, 200D), "
         "('BR_THREE', '2026-08-14', 'BR', 3, 100D, 400D), "
@@ -47,118 +52,274 @@ def _source(spark, *, later_official=False):
     )
 
 
-def _calibrated(spark, **kwargs):
-    return _with_latest_margin_calibration(
-        _source(spark, **kwargs), margin_calibration_as_of_date=CALIBRATION_DATE
+def test_raw_or_neighbour_margin_cannot_admit_money(spark):
+    frame = _with_margin_policy(_source(spark, later_official=True))
+    rows = {r.contract_id: r for r in frame.collect()}
+    assert rows["BR_TAIL"].margin_required_estimate is None
+    for row in rows.values():
+        assert row.margin_calibration_factor is None
+        assert row.official_initial_margin is None
+        assert row.model_quality == "unavailable"
+
+
+def _state(kind="scenario", **changes):
+    state = {
+        "kind": kind,
+        "contract_id": "BR_TAIL",
+        "assetcode": "BR",
+        "clearing_type": "mc",
+        "economics_session_date": "2026-08-14",
+        "effective_session_date": "2026-08-15",
+        "effective_from": "2026-08-15T00:00:00Z",
+        "effective_to": "2026-08-15T20:50:00Z",
+        "published_at": "2026-08-14T23:59:00Z",
+        "observed_at": "2026-08-14T23:59:30Z",
+        "source_hash": "a" * 64,
+    }
+    if kind == "official":
+        state.update(initial_margin=201.25, imtime="2026-08-14T23:58:00Z")
+    else:
+        state.update(
+            maturity_rank=2,
+            last_trade_date="2026-12-15",
+            normalized_spot=100.0,
+            mr_current=0.18,
+            mr_base=0.18,
+            ir_up=0.1,
+            ir_down=0.1,
+            addon_up=0.011,
+            addon_down=0.011,
+            settle=100.0,
+            center=100.0,
+            min_step=1.0,
+            step_price_rub=1.0,
+            radius_pct=15.0,
+        )
+    return dict(state, **changes)
+
+
+def _packets(*states):
+    return {("BR_TAIL", "2026-08-14", "2026-08-15"): json.dumps(states)}
+
+
+def test_intraday_revision_and_later_contract_cannot_change_opening_margin(spark):
+    official = _state(
+        "official",
+        source_hash="b" * 64,
+        published_at="2026-08-15T10:00:00Z",
+        observed_at="2026-08-15T10:00:20Z",
     )
-
-
-def _gate(frame, calibration_date=CALIBRATION_DATE):
-    return _fail_closed_on_missing_inputs(
-        frame,
-        allow_calibrated_latest_margin=True,
-        margin_calibration_as_of_date=calibration_date,
-    )
-
-
-def test_explicit_calibration_uses_exact_date_and_nearest_rank(spark):
-    frame = _calibrated(spark)
-    rows = {row.contract_id: row.asDict() for row in frame.collect()}
-    assert rows["BR_ONE"]["margin_required_estimate"] == 200.0
-    assert rows["BR_THREE"]["margin_required_estimate"] == 400.0
-    assert rows["BR_ONE"]["model_quality"] == "official_initial_margin"
+    receipts = _packets(_state(), official)
+    frame = _with_margin_policy(_source(spark, later_official=True), margin_packets=receipts)
+    rows = {r.contract_id: r for r in frame.collect()}
     tail = rows["BR_TAIL"]
-    assert tail["margin_required_estimate"] == 300.0
-    assert tail["margin_calibration_rank"] == 1
-    assert tail["margin_calibration_factor"] == 2.0
-    assert tail["margin_calibration_as_of_date"] == CALIBRATION_DATE
-    assert tail["margin_calibration_source"] == "latest_official_nearest_rank"
-    assert tail["model_quality"] == "calibrated_nearest_rank"
-    assert tail["official_initial_margin"] is None
-    assert tail["margin_buffer_pct"] == 0.0
-    latest, historical = _gate(frame)
-    assert latest["INITIALMARGIN"] == historical["INITIALMARGIN"] == 1
+    expected = (118 * math.exp(0.1 * 122 / 365) - 100 + 1.1) * 1.15
+    assert tail.margin_required_estimate == pytest.approx(expected)
+    assert tail.margin_required_no_buffer == tail.margin_required_estimate
+    assert tail.model_quality == "scenario_no_k"
+    assert tail.official_initial_margin is None
+    assert tail.margin_calibration_factor is None
+    first, second = json.loads(tail.source_flags_json)["margin_timeline"]
+    assert first["amount"] == pytest.approx(expected)
+    assert first["source_hash"] == "a" * 64
+    switch = int(datetime.fromisoformat("2026-08-15T10:00:20+00:00").timestamp() * 1e6)
+    assert first["end_us"] == second["start_us"] == switch
+    assert second["amount"] == 201.25
+    assert second["quality"] == "official_initial_margin"
+    assert second["source_hash"] == "b" * 64
+    assert (
+        json.loads(tail.source_document_hashes_json)["margin_states"]
+        == hashlib.sha256(next(iter(receipts.values())).encode()).hexdigest()
+    )
+    prior = _with_margin_policy(_source(spark), margin_packets=_packets(_state()))
+    assert (
+        prior.where("contract_id='BR_TAIL'").first().margin_required_estimate
+        == tail.margin_required_estimate
+    )
+    assert all(r.model_quality == "unavailable" for cid, r in rows.items() if cid != "BR_TAIL")
+    report = _margin_report(frame)
+    assert report["scenario_margin_rows"] == 1
+    assert report["unavailable_economics_rows"] == 3
 
 
-def test_explicit_calibration_does_not_use_a_later_official_snapshot(spark):
-    frame = _calibrated(spark, later_official=True)
-    tail = frame.where("contract_id = 'BR_TAIL'").first()
-    assert tail.margin_required_estimate == 300.0
-    assert tail.margin_calibration_as_of_date == CALIBRATION_DATE
-    _gate(frame)
-
-
-def test_margin_is_invariant_to_future_go_and_excludes_expired_inputs(spark):
+def test_late_official_is_unavailable_at_open_and_still_requires_valid_evidence(spark):
     from pyspark.sql import functions as F
 
-    source = _source(spark, later_official=True)
-    target = source.where("contract_id='BR_TAIL'")
-    for pin in (None, CALIBRATION_DATE):
+    packet = _packets(_state("official", observed_at="2026-08-15T10:00:20Z"))
+    frame = _with_margin_policy(
+        _source(spark).where("contract_id='BR_TAIL'"), margin_packets=packet
+    )
+    report = _margin_report(frame)
+    assert report["unavailable_economics_rows"] == report["margin_timeline_rows"] == 1
+    assert report["official_margin_rows"] == 0
+    with pytest.raises(RuntimeError, match="margin evidence failure"):
+        _margin_report(frame.withColumn("source_document_hashes_json", F.lit("{}")))
+    flags = json.loads(frame.first().source_flags_json)
+    flags["margin_timeline"] *= 2
+    with pytest.raises(RuntimeError, match="margin evidence failure"):
+        _margin_report(frame.withColumn("source_flags_json", F.lit(json.dumps(flags))))
 
-        def value(frame):
-            return (
-                _with_latest_margin_calibration(frame, margin_calibration_as_of_date=pin)
-                .where("contract_id='BR_TAIL'")
-                .first()
-            )
 
-        assert value(source).margin_required_estimate == 300.0
-        assert value(source.where("contract_id<>'BR_LATER'")).margin_required_estimate == 300.0
-        row = value(target.unionByName(source.where("contract_id='BR_LATER'")))
-        assert row.margin_calibration_as_of_date is None
-        assert row.margin_required_estimate is None
+def test_margin_requires_verified_matching_inputs(spark):
+    from pyspark.sql import functions as F
 
+    source = _source(spark).where("contract_id='BR_TAIL'")
     invalid = {
         "unknown_fx": ("__fx_capture_ts", None),
         "late_fx": ("__fx_capture_ts", "2026-08-15 00:01:00"),
+        "unpublished_fx": ("__fx_available_ts", "2026-08-14 19:01:00"),
+        "not_admitted": ("__execution_admitted", False),
         "late_document": ("__contract_available_ts", "2026-08-15 00:00:01"),
         "unknown_publication": ("__contract_available_ts", None),
         "late_formula": ("__formula_available_ts", "2026-08-15 00:01:00"),
         "expired": ("expiration_date", "2026-08-14"),
         "ended": ("effective_to_ts", "2026-08-15 00:00:00"),
-        "future_start": ("effective_from_ts", "2026-08-15 00:01:00"),
         "stale": ("economics_session_date", "2026-08-13"),
         "clearing": ("clearing_type", "tc"),
         "fallback": ("effective_session_source", "calendar_day_fallback"),
         "gap": ("effective_session_source", "calendar_gap_fallback"),
         "unknown_end": ("__session_end", None),
         "regime": ("min_step", 0.1),
-        "currency": ("quote_currency", "RUB"),
-        "lot": ("lot_volume", 2.0),
+        "unknown_lot": ("lot_volume", None),
+        "invalid_rate": ("fx_rate_to_rub", float("nan")),
+        "unknown_quote": ("quote_currency", None),
+        "unknown_mr": ("mr1", None),
+        "maturity": ("maturity_rank", 1),
+        "asset": ("assetcode", "OTHER"),
+        "default_radius": ("radius_source", "policy_default"),
+        "settle": ("last_settle_price", 101.0),
     }
     cases = spark.sql(
         "SELECT * FROM VALUES "
         + ",".join(f"('{case}')" for case in invalid)
         + " AS cases(scenario)"
     )
-    frame = source.where("contract_id IN ('BR_ONE','BR_TAIL')").crossJoin(cases)
+    frame = source.crossJoin(cases)
     for case, (name, value) in invalid.items():
         frame = frame.withColumn(
             name,
             F.when(
-                (F.col("scenario") == case) & (F.col("contract_id") == "BR_ONE"),
-                F.lit(value).cast(source.schema[name].dataType),
+                F.col("scenario") == case, F.lit(value).cast(source.schema[name].dataType)
             ).otherwise(F.col(name)),
         )
-    frame = frame.withColumn("assetcode", F.col("scenario")).withColumn(
-        "contract_id", F.concat("scenario", F.lit("_"), "contract_id")
-    )
-    rejected = _with_latest_margin_calibration(frame).where("contract_id LIKE '%BR_TAIL'").collect()
-    assert {row.assetcode for row in rejected} == set(invalid)
+    rejected = _with_margin_policy(frame, margin_packets=_packets(_state())).collect()
+    assert {row.scenario for row in rejected} == set(invalid)
     for row in rejected:
-        assert row.margin_required_estimate is None, row.assetcode
-        assert row.margin_calibration_factor is None, row.assetcode
-        assert row.model_quality == "unavailable", row.assetcode
+        assert row.margin_required_estimate is None, row.scenario
+        assert row.margin_calibration_factor is None, row.scenario
+        assert row.model_quality == "unavailable", row.scenario
+        assert json.loads(row.source_flags_json)["margin_timeline"] == [], row.scenario
 
 
-def test_explicit_calibration_missing_exact_date_fails_closed(spark):
-    absent = date(2026, 8, 13)
-    frame = _with_latest_margin_calibration(_source(spark), margin_calibration_as_of_date=absent)
-    tail = frame.where("contract_id = 'BR_TAIL'").first()
-    assert tail.margin_required_estimate is None
-    assert tail.model_quality == "unavailable"
-    with pytest.raises(RuntimeError, match="CALIBRATED_INITIALMARGIN=1"):
-        _gate(frame, absent)
+def test_weekly_calendar_cannot_extend_a_daily_margin_receipt(spark, monkeypatch):
+    from trading_advisor_3000.spark_jobs import moex_contract_economics_job as job
+
+    calendar = spark.sql("""
+        SELECT 'FUT_BR' AS instrument_id, * FROM VALUES
+          ('1d',DATE '2026-08-15',TIMESTAMP '2026-08-15 07:00:00',TIMESTAMP '2026-08-15 20:50:00'),
+          ('1w',DATE '2026-08-15',TIMESTAMP '2026-08-11 07:00:00',TIMESTAMP '2026-08-17 20:50:00'),
+          ('1d',DATE '2026-08-16',TIMESTAMP '2026-08-16 07:00:00',TIMESTAMP '2026-08-16 20:50:00')
+        AS schedule(timeframe,session_date,session_open_ts,session_close_ts)
+    """)
+    monkeypatch.setattr(job, "read_spark_delta", lambda *_: calendar)
+    specs = spark.sql("SELECT 'FUT_BR' AS instrument_id, DATE '2026-08-14' AS trade_date")
+    start, end = (
+        job._with_effective_sessions(specs, canonical_session_calendar_path="test")
+        .selectExpr("CAST(effective_from_ts AS STRING)", "CAST(__session_end AS STRING)")
+        .first()
+    )
+    assert start == "2026-08-15 07:00:00"
+    assert end == "2026-08-15 20:50:00.000001"
+
+
+def test_rejects_receipt_outside_canonical_scope(spark):
+    packets = {("BR_TYPO", "2026-08-14", "2026-08-15"): json.dumps([_state("official")])}
+    with pytest.raises(ValueError, match="outside canonical"):
+        _with_margin_policy(_source(spark), margin_packets=packets)
+
+
+def test_native_rank_and_margin_ignore_inferred_specs_and_stop_at_close(spark, monkeypatch):
+    from trading_advisor_3000.spark_jobs import moex_contract_economics_job as job
+
+    raw = spark.sql("""
+        SELECT 'TEST' assetcode, *, CAST(trade_date AS TIMESTAMP) fetched_at_utc,
+            DATE '2026-11-01' last_del_date, 1D min_step, 1D lot_volume, 100D last_settle_price,
+            'hash' source_document_hash, CAST(NULL AS STRING) quote_currency
+        FROM VALUES
+        ('OK',DATE '2026-08-13',DATE '2026-12-15','{"CURRENCYID":"RUB"}',1D),
+        ('OK',DATE '2026-08-14',DATE '2026-12-15','{"CURRENCYID":"RUB"}',2D),
+        ('GUESS',DATE '2026-08-14',DATE '2026-11-01','{}',1D),
+        ('DEL',DATE '2026-08-14',NULL,'{"CURRENCYID":"RUB"}',1D),
+        ('MAT',DATE '2026-08-14',DATE '2026-11-01','{"CURRENCYID":"RUB","MATDATE":"2026-11-01"}',1D)
+        AS specs(moex_secid,trade_date,last_trade_date,raw_payload_json,official_step_price)
+    """)
+    calendar = spark.sql("""
+        SELECT 'FUT_TEST' instrument_id,'1d' timeframe,session_date,
+            CAST(session_date AS TIMESTAMP)+INTERVAL 7 HOURS session_open_ts,
+            CAST(session_date AS TIMESTAMP)+INTERVAL 20 HOURS session_close_ts
+        FROM VALUES (DATE '2026-08-14'),(DATE '2026-08-15') AS cal(session_date)
+    """)
+    fx = spark.sql("""
+        SELECT rate_date, 'mc' clearing_type, 'RUB' base_currency,'RUB/RUB' fx_pair,
+            CAST(rate_date AS TIMESTAMP) __fx_available_ts,
+            CAST(rate_date AS TIMESTAMP) __fx_capture_ts,1D rate_to_rub,'fx' source_document_hash
+        FROM VALUES (DATE '2026-08-13'),(DATE '2026-08-14') AS rates(rate_date)
+    """)
+    risk = spark.sql("""
+        SELECT 'TEST' assetcode, DATE '2026-08-13' risk_session_date, 0.18D mr1,
+            0.2D mr2,0.3D mr3,0D radius_pct,'source' radius_source,
+            'x' source_limits_hash,'y' source_staticparams_hash,
+            TIMESTAMP '2026-08-13 12:00:00' __risk_available_from_ts
+    """)
+    monkeypatch.setattr(
+        job, "read_spark_delta", lambda _, path, **kw: raw if path == "raw" else calendar
+    )
+    receipts = {}
+    for cid, day in [("OK", 14), ("OK", 15), ("GUESS", 15), ("DEL", 15), ("MAT", 15)]:
+        origin, session = f"2026-08-{day - 1}", f"2026-08-{day}"
+        state = _state(
+            "official",
+            contract_id=cid,
+            assetcode="TEST",
+            economics_session_date=origin,
+            effective_session_date=session,
+            effective_from=session + "T07:00:00Z",
+            effective_to=session + "T20:50:00Z",
+            imtime=session + "T06:35:00Z",
+            published_at=session + "T06:40:00Z",
+            observed_at=session + "T06:41:00Z",
+        )
+        receipts[cid, origin, session] = json.dumps([state])
+    frame = job._economics_frame(
+        job._contract_specs_frame(spark, "raw"),
+        fx,
+        risk,
+        canonical_session_calendar_path="calendar",
+        margin_packets=receipts,
+    )
+    rows = (
+        frame.selectExpr(
+            "*",
+            "CAST(effective_from_ts AS STRING) AS start",
+            "CAST(effective_to_ts AS STRING) AS end",
+        )
+        .orderBy("contract_id", "effective_from_ts")
+        .collect()
+    )
+    rejected = [r for r in rows if r.contract_id != "OK"]
+    assert {r.contract_id for r in rejected} == {"GUESS", "DEL", "MAT"}
+    for r in rejected:
+        assert r.maturity_rank is None and r.margin_required_estimate is None, r.contract_id
+    first, second = [r for r in rows if r.contract_id == "OK"]
+    assert first.maturity_rank == second.maturity_rank == 1
+    assert first.margin_required_estimate == second.margin_required_estimate == 201.25
+    assert first.end == second.start == "2026-08-15 07:00:00"
+    flags = json.loads(first.source_flags_json)
+    assert flags["margin_session_end"] == "2026-08-14T20:00:00.000001Z"
+    assert (
+        flags["margin_timeline"][0]["end_us"]
+        == int(datetime.fromisoformat("2026-08-14T20:00:00+00:00").timestamp() * 1e6) + 1
+    )
 
 
 def test_official_requires_verified_session_interval(spark):
@@ -174,15 +335,15 @@ def test_official_requires_verified_session_interval(spark):
     )
     frame = (
         _source(spark)
-        .where("contract_id='BR_ONE'")
+        .where("contract_id='BR_TAIL'")
         .crossJoin(cases)
-        .withColumn("assetcode", F.col("scenario"))
         .withColumn("effective_session_source", F.col("provenance"))
         .withColumn("__session_end", F.when(F.col("closed"), F.col("__session_end")))
     )
-    rows = {r.scenario: r for r in _with_latest_margin_calibration(frame).collect()}
-    assert rows["known"].official_initial_margin == 200.0
-    assert rows["known"].margin_required_estimate == 200.0
+    result = _with_margin_policy(frame, margin_packets=_packets(_state("official"), _state()))
+    rows = {r.scenario: r for r in result.collect()}
+    assert rows["known"].official_initial_margin == 201.25
+    assert rows["known"].margin_required_estimate == 201.25
     assert rows["known"].effective_to_ts == rows["known"]["__session_end"]
     for case in ("day", "gap", "open"):
         assert rows[case].official_initial_margin is None, case
@@ -190,70 +351,23 @@ def test_official_requires_verified_session_interval(spark):
         assert rows[case].model_quality == "unavailable", case
 
 
-def test_latest_official_margin_is_required_by_default(spark):
-    frame = _with_latest_margin_calibration(_source(spark))
-    with pytest.raises(RuntimeError, match="INITIALMARGIN=1"):
-        _fail_closed_on_missing_inputs(frame)
-
-
-def test_historical_mode_requires_an_explicit_date(spark):
-    with pytest.raises(ValueError, match="explicit calibration date"):
-        _fail_closed_on_missing_inputs(
-            _with_latest_margin_calibration(_source(spark)),
-            allow_calibrated_latest_margin=True,
-        )
-
-
-@pytest.mark.parametrize("formula", [None, 0.0, -1.0])
-def test_missing_or_nonpositive_formula_stays_unavailable(spark, formula):
-    from pyspark.sql import functions as F
-
-    source = _source(spark).withColumn(
-        "margin_radius_adjusted",
-        F.when(F.col("contract_id") == "BR_TAIL", F.lit(formula).cast("double")).otherwise(
-            F.col("margin_radius_adjusted")
-        ),
-    )
-    frame = _with_latest_margin_calibration(source, margin_calibration_as_of_date=CALIBRATION_DATE)
-    tail = frame.where("contract_id = 'BR_TAIL'").first()
-    assert tail.margin_required_estimate is None
-    assert tail.model_quality == "unavailable"
-    with pytest.raises(RuntimeError, match="CALIBRATED_INITIALMARGIN=1"):
-        _gate(frame)
-
-
 @pytest.mark.parametrize(
     "column,value",
     [
-        ("margin_calibration_factor", None),
-        ("margin_calibration_factor", 0.0),
-        ("margin_calibration_factor", -1.0),
-        ("margin_calibration_factor", float("nan")),
-        ("margin_calibration_factor", float("inf")),
-        ("margin_required_estimate", None),
-        ("margin_required_estimate", 0.0),
-        ("margin_required_estimate", -1.0),
+        ("margin_calibration_factor", 1.0),
         ("margin_required_estimate", float("nan")),
         ("margin_required_estimate", float("inf")),
-        ("margin_calibration_as_of_date", date(2026, 8, 13)),
-        ("margin_calibration_as_of_date", None),
+        ("margin_required_estimate", -1.0),
         ("margin_calibration_source", "unverified_source"),
-        ("model_quality", "unavailable"),
+        ("model_quality", "calibrated_nearest_rank"),
     ],
 )
-def test_historical_margin_gate_rejects_invalid_model_metadata(spark, column, value):
+def test_no_calibration_or_unverified_amount_passes_report(spark, column, value):
     from pyspark.sql import functions as F
 
-    frame = _calibrated(spark)
-    dtype = frame.schema[column].dataType
-    changed = frame.withColumn(
-        column,
-        F.when(F.col("contract_id") == "BR_TAIL", F.lit(value).cast(dtype)).otherwise(
-            F.col(column)
-        ),
-    )
-    with pytest.raises(RuntimeError, match="CALIBRATED_INITIALMARGIN=1"):
-        _gate(changed)
+    frame = _with_margin_policy(_source(spark)).withColumn(column, F.lit(value))
+    with pytest.raises(RuntimeError, match="margin evidence failure"):
+        _margin_report(frame)
 
 
 @pytest.mark.parametrize(
@@ -267,51 +381,11 @@ def test_historical_margin_gate_rejects_invalid_model_metadata(spark, column, va
         ("step_price_rub", "STEPPRICE"),
     ],
 )
-def test_calibration_does_not_relax_other_required_inputs(spark, column, label):
+def test_margin_unavailability_does_not_relax_other_required_inputs(spark, column, label):
     from pyspark.sql import functions as F
 
-    frame = _calibrated(spark).withColumn(
+    frame = _with_margin_policy(_source(spark)).withColumn(
         column, F.when(F.col("contract_id") != "BR_TAIL", F.col(column))
     )
     with pytest.raises(RuntimeError, match=f"{label}=1"):
-        _gate(frame)
-
-
-def test_explicit_calibration_has_no_cross_asset_fallback(spark):
-    from pyspark.sql import functions as F
-
-    source = _source(spark).withColumn(
-        "assetcode",
-        F.when(F.col("contract_id") == "BR_TAIL", F.lit("SI")).otherwise(F.col("assetcode")),
-    )
-    frame = _with_latest_margin_calibration(source, margin_calibration_as_of_date=CALIBRATION_DATE)
-    assert frame.where("contract_id = 'BR_TAIL'").first().margin_required_estimate is None
-    with pytest.raises(RuntimeError, match="CALIBRATED_INITIALMARGIN=1"):
-        _gate(frame)
-
-
-def test_calibration_duplicate_pairs_keep_existing_fail_closed_report(spark):
-    from pyspark.sql import functions as F
-
-    from trading_advisor_3000.spark_jobs.moex_contract_economics_job import (
-        _margin_calibration_report,
-    )
-
-    source = _source(spark)
-    duplicate = source.where("contract_id = 'BR_ONE'").withColumn(
-        "contract_id", F.lit("BR_ONE_DUPLICATE")
-    )
-    frame = _with_latest_margin_calibration(
-        source.unionByName(duplicate), margin_calibration_as_of_date=CALIBRATION_DATE
-    )
-    with pytest.raises(RuntimeError, match="duplicate"):
-        _margin_calibration_report(frame)
-
-
-def test_historical_margin_gate_rejects_future_calibration_date(spark):
-    from pyspark.sql import functions as F
-
-    future = date(2026, 10, 6)
-    frame = _calibrated(spark).withColumn("margin_calibration_as_of_date", F.lit(future))
-    with pytest.raises(RuntimeError, match="CALIBRATED_INITIALMARGIN=1"):
-        _gate(frame, future)
+        _fail_closed_on_missing_inputs(frame)

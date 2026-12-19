@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, datetime, time
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -33,6 +33,7 @@ from trading_advisor_3000.product_plane.data_plane.moex.baseline_update import (
     BASELINE_UPDATE_REPORT_FILENAME,
     DEFAULT_CF_CATCH_UP_TIMEFRAMES,
     ECONOMICS_REFRESH_MODE_REFRESH,
+    margin_state_options,
     run_moex_baseline_update,
 )
 from trading_advisor_3000.product_plane.data_plane.moex.contract_parameter_continuation import (
@@ -205,8 +206,8 @@ MOEX_BASELINE_UPDATE_OP_CONFIG_SCHEMA = {
     "canonical_economics_root": DagsterField(str, is_required=False),
     "economics_source_paths": DagsterField(dict, is_required=False),
     "economics_parameter_evidence": DagsterField(dict, is_required=False),
-    "allow_calibrated_latest_margin": DagsterField(bool, is_required=False),
-    "margin_calibration_as_of_date": DagsterField(str, is_required=False),
+    "margin_states_path": DagsterField(str, is_required=False),
+    "margin_states_sha256": DagsterField(str, is_required=False),
     "daily_open_interest_path": DagsterField(str, is_required=False),
     "daily_open_interest_version": DagsterField(int, is_required=False),
     "canonical_closed_session_dates_path": DagsterField(str, is_required=False),
@@ -386,18 +387,12 @@ def _baseline_paths_from_root(root: Path) -> dict[str, Path]:
 
 
 def _baseline_economics_options(config: Mapping[str, object]) -> dict[str, object]:
-    enabled = config.get("allow_calibrated_latest_margin", False)
-    as_of = config.get("margin_calibration_as_of_date") or None
-    if type(enabled) is not bool:
-        raise TypeError("allow_calibrated_latest_margin must be bool")
-    if enabled != (as_of is not None):
-        raise ValueError("margin calibration switch and exact date must be supplied together")
-    result: dict[str, object] = {}
-    if as_of is not None:
-        result.update(
-            allow_calibrated_latest_margin=enabled,
-            margin_calibration_as_of_date=date.fromisoformat(str(as_of)),
-        )
+    if {"allow_calibrated_latest_margin", "margin_calibration_as_of_date"}.intersection(config):
+        raise ValueError("margin calibration has been retired")
+    path = config.get("margin_states_path")
+    result = margin_state_options(
+        Path(str(path)) if path is not None else None, config.get("margin_states_sha256")
+    )
     evidence_config = dict(config.get("economics_parameter_evidence") or {})
     if evidence_config:
         evidence = MoexContractParameterEvidence(
@@ -443,8 +438,8 @@ def build_moex_baseline_update_run_config(
     economics_history_refresh: bool = False,
     economics_source_paths: Mapping[str, Path] | None = None,
     economics_parameter_evidence: Mapping[str, str] | None = None,
-    allow_calibrated_latest_margin: bool = False,
-    margin_calibration_as_of_date: date | None = None,
+    margin_states_path: Path | None = None,
+    margin_states_sha256: str | None = None,
     daily_open_interest_path: Path | None = None,
     daily_open_interest_version: int | None = None,
     canonical_closed_session_dates_path: Path | None = None,
@@ -474,23 +469,14 @@ def build_moex_baseline_update_run_config(
             else ",".join(str(item).strip() for item in cf_catch_up_timeframes if str(item).strip())
         )
     )
-    if (
-        margin_calibration_as_of_date is not None
-        and type(margin_calibration_as_of_date) is not date
-    ):
-        raise TypeError("margin_calibration_as_of_date must be date, excluding datetime")
+    state_options = margin_state_options(margin_states_path, margin_states_sha256)
     binding = {
         "economics_history_refresh": economics_history_refresh,
         "economics_source_paths": {
             key: path.as_posix() for key, path in (economics_source_paths or {}).items()
         },
         "economics_parameter_evidence": dict(economics_parameter_evidence or {}),
-        "allow_calibrated_latest_margin": allow_calibrated_latest_margin,
-        **(
-            {"margin_calibration_as_of_date": margin_calibration_as_of_date.isoformat()}
-            if margin_calibration_as_of_date
-            else {}
-        ),
+        **{k: v.as_posix() if isinstance(v, Path) else v for k, v in state_options.items()},
         **(
             {
                 "daily_open_interest_path": daily_open_interest_path.as_posix(),
@@ -2044,6 +2030,8 @@ def execute_moex_baseline_update_job(
     stability_lag_minutes: int = DEFAULT_STABILITY_LAG_MINUTES,
     expand_contract_chain: bool = True,
     coverage_mode: str = "local_tail",
+    margin_states_path: Path | None = None,
+    margin_states_sha256: str | None = None,
     extra_tags: dict[str, str] | None = None,
     raise_on_error: bool = False,
 ) -> dict[str, object]:
@@ -2069,6 +2057,8 @@ def execute_moex_baseline_update_job(
         stability_lag_minutes=stability_lag_minutes,
         expand_contract_chain=expand_contract_chain,
         coverage_mode=coverage_mode,
+        margin_states_path=margin_states_path,
+        margin_states_sha256=margin_states_sha256,
     )
     normalized_staging_profile = staging_profile.strip() or "verification"
     tags: dict[str, str] = {

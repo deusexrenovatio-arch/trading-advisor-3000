@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -20,7 +21,12 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     read_filtered_delta_table_rows,
 )
 
-from .economics import MOEX_CONTRACT_ECONOMICS_MODEL_VERSION, MOEX_MARGIN_BUFFER_POLICY_VERSION
+from .economics import (
+    MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+    MOEX_MARGIN_BUFFER_POLICY_VERSION,
+    _margin_end,
+    _observed_at,
+)
 
 PUBLISHED_REUSE_MAX_SOURCE_AGE_DAYS = 3
 REQUIRED_POSITIVE_FIELDS = (
@@ -101,13 +107,44 @@ def _try_parse_utc_timestamp(value: object) -> datetime | None:
 def _is_positive_finite_number(value: object) -> bool:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return math.isfinite(number) and number > 0
 
 
+def _valid_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _complete_margin_window(flags, session, start, price_end, amount, quality):
+    """Require coverage through the confirmed session close, excluding overnight."""
+    end = _margin_end(flags, session, price_end)
+    timeline = flags.get("margin_timeline")
+    if not end or not isinstance(timeline, list) or not timeline:
+        return False
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    cursor = (start - epoch) // timedelta(microseconds=1)
+    for event in timeline:
+        if not (
+            isinstance(event, dict)
+            and type(event.get("start_us")) is int
+            and type(event.get("end_us")) is int
+            and event["start_us"] == cursor < event["end_us"]
+            and type(event.get("amount")) in (float, int)
+            and _is_positive_finite_number(event["amount"])
+            and event.get("quality") in ("scenario_no_k", "official_initial_margin")
+            and _valid_digest(event.get("source_hash"))
+        ):
+            return False
+        cursor = event["end_us"]
+    return (
+        cursor == (end - epoch) // timedelta(microseconds=1)
+        and timeline[0]["amount"] == amount
+        and timeline[0]["quality"] == quality
+    )
+
+
 def _reuse_margin_errors(row, session):
-    # The emergency publication age limit does not extend a calibration.
     errors = []
     if row["model_version"] != MOEX_CONTRACT_ECONOMICS_MODEL_VERSION:
         errors.append("model_version")
@@ -117,8 +154,11 @@ def _reuse_margin_errors(row, session):
         errors.append("expiration_date")
     try:
         flags = json.loads(row["source_flags_json"] or "{}")
+        hashes = json.loads(row["source_document_hashes_json"] or "{}")
     except (ValueError, TypeError):
-        flags = {}
+        return [*errors, "margin_provenance"]
+    if not isinstance(hashes, dict) or not _valid_digest(hashes.get("margin_states")):
+        errors.append("margin_states")
     cutoff = _try_parse_utc_timestamp(row["effective_from_ts"])
     quality = row["model_quality"]
     if not isinstance(flags, dict):
@@ -128,46 +168,43 @@ def _reuse_margin_errors(row, session):
     if not currency:
         errors.append("quote_currency")
     elif currency != "RUB":
-        fixing = _try_parse_utc_timestamp(flags.get("fx_available_ts"))
-        captured = _try_parse_utc_timestamp(flags.get("fx_capture_ts"))
+        fixing = _observed_at(flags.get("fx_available_ts"))
+        captured = _observed_at(flags.get("fx_capture_ts"))
         if not (fixing and captured and cutoff and fixing <= captured <= cutoff):
             errors.append("fx_capture_ts")
+    if flags.get("execution_admissible", True) is not True:
+        errors.append("execution_admissible")
     calendar = flags.get("effective_session_source")
     if calendar != "canonical_session_calendar":
         errors.append("effective_session_source")
-    if _try_parse_utc_timestamp(row["effective_to_ts"]) is None:
+    if row["clearing_type"] != "mc":
+        errors.append("clearing_type")
+    if any(
+        row["margin_calibration_" + name] is not None
+        for name in ("factor", "as_of_date", "rank", "source")
+    ):
+        errors.append("margin_calibration")
+    if row["margin_required_no_buffer"] != row["margin_required_estimate"]:
+        errors.append("margin_required_no_buffer")
+    official = row["margin_required_estimate"] if quality == "official_initial_margin" else None
+    if row["official_initial_margin"] != official:
+        errors.append("official_initial_margin")
+    timeline = flags.get("margin_timeline")
+    end = _try_parse_utc_timestamp(row["effective_to_ts"])
+    if not end:
         errors.append("effective_to_ts")
-    if quality == "official_initial_margin":
-        if row["official_initial_margin"] != row["margin_required_estimate"]:
-            errors.append("official_initial_margin")
-    elif quality in ("calibrated_asset_rank", "calibrated_nearest_rank"):
+    elif not cutoff or not _complete_margin_window(
+        flags, session, cutoff, end, row["margin_required_estimate"], quality
+    ):
+        errors.append("margin_timeline")
+    elif any(event["quality"] == "scenario_no_k" for event in timeline):
         required.append("risk_available_from_ts")
-        if currency == "RUB":
-            required.append("fx_available_ts")
-        rank = row["margin_calibration_rank"]
-        exact = rank == row["maturity_rank"]
-        factor = row["margin_calibration_factor"]
-        formula = row["margin_radius_adjusted"]
-        if not (
-            row["clearing_type"] == "mc"
-            and str(row["effective_session_date"])[:10] == session.isoformat()
-            and row["margin_calibration_as_of_date"] == row["economics_session_date"]
-            and rank
-            and rank > 0
-            and row["maturity_rank"]
-            and row["maturity_rank"] > 0
-            and exact == (quality == "calibrated_asset_rank")
-            and row["margin_calibration_source"]
-            == ("latest_official_asset_rank" if exact else "latest_official_nearest_rank")
-            and _is_positive_finite_number(factor)
-            and _is_positive_finite_number(formula)
-            and row["margin_required_estimate"] == factor * formula
-        ):
-            errors.append("margin_calibration")
-    else:
-        errors.append("model_quality")
+        if not row["maturity_rank"] or row["maturity_rank"] < 1:
+            errors.append("maturity_rank")
+        if row["radius_source"] not in ("source", "not_applicable_pure_rub"):
+            errors.append("radius_source")
     for key in required:
-        published = _try_parse_utc_timestamp(flags.get(key))
+        published = _observed_at(flags.get(key))
         if not published or not cutoff or published > cutoff:
             errors.append(key)
     return errors
@@ -216,7 +253,7 @@ def _published_contract_economics_coverage(
         table_path,
         filters=[
             ("contract_id", "in", list(required_contract_ids)),
-            ("effective_session_date", "<=", target_session_date.isoformat()),
+            ("effective_session_date", "=", target_session_date.isoformat()),
         ],
         columns=[
             "contract_id",
@@ -235,10 +272,12 @@ def _published_contract_economics_coverage(
             "margin_calibration_factor",
             "margin_calibration_rank",
             "maturity_rank",
-            "margin_radius_adjusted",
+            "radius_source",
+            "margin_required_no_buffer",
             "margin_calibration_source",
             "expiration_date",
             "source_flags_json",
+            "source_document_hashes_json",
         ],
     )
     target_day_start_utc = datetime(
@@ -262,39 +301,19 @@ def _published_contract_economics_coverage(
     covered_rows: list[dict[str, object]] = []
     source_age_days: list[int] = []
     for contract_id in required_contract_ids:
-        dated_rows: list[tuple[date, dict[str, object]]] = []
-        for row in rows_by_contract[contract_id]:
-            try:
-                effective_session_date = date.fromisoformat(
-                    str(row.get("effective_session_date") or "")[:10]
-                )
-            except ValueError:
-                continue
-            dated_rows.append((effective_session_date, row))
-        if not dated_rows:
-            missing_contract_ids.append(contract_id)
-            continue
-        latest_effective_session_date = max(item[0] for item in dated_rows)
         candidates: list[dict[str, object]] = []
-        for effective_session_date, row in dated_rows:
-            if effective_session_date != latest_effective_session_date:
+        for row in rows_by_contract[contract_id]:
+            # Mere wall-clock overlap cannot prove this is the same trading session.
+            if str(row["effective_session_date"])[:10] != target_session_date.isoformat():
                 continue
             effective_from = _try_parse_utc_timestamp(row.get("effective_from_ts"))
             effective_to = _try_parse_utc_timestamp(row.get("effective_to_ts"))
-            if effective_from is None:
+            if effective_from is None or effective_from >= target_day_end_utc:
                 continue
-            if latest_effective_session_date == target_session_date:
-                if effective_from >= target_day_end_utc:
-                    continue
-                if effective_to is not None and (
-                    effective_to <= effective_from or effective_to <= target_day_start_utc
-                ):
-                    continue
-            else:
-                if effective_from >= target_day_start_utc:
-                    continue
-                if effective_to is not None and effective_to < target_day_end_utc:
-                    continue
+            if effective_to is not None and (
+                effective_to <= effective_from or effective_to <= target_day_start_utc
+            ):
+                continue
             candidates.append(row)
         if not candidates:
             missing_contract_ids.append(contract_id)
@@ -365,7 +384,7 @@ def _snapshot_card(row, day, pages):
 
 
 def _weekend_prelistings(coverage, source_error, raw_reference, ingest_till_utc):
-    """MOEX SPECTRA §2.12.3: new instruments start after the additional session."""
+    """MOEX SPECTRA В§2.12.3: new instruments start after the additional session."""
     renewal = source_error.native_history_renewal or {}
     check = renewal.get("current_crosscheck", {})
     observed_pages = check.get("source_audit", {}).get("pages", [])

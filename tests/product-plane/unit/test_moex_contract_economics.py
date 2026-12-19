@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
 
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
@@ -119,16 +122,16 @@ def test_br_step_price_and_margin_formula_use_moex_stepprice() -> None:
     assert economics["tick_value_currency"] == pytest.approx(0.1)
     assert economics["step_price_rub"] == pytest.approx(7.19077)
     assert economics["margin_formula_base"] == pytest.approx(8110.3256676)
-    assert economics["margin_required_no_buffer"] == pytest.approx(17721.61)
+    assert economics["margin_required_no_buffer"] is None
     assert economics["margin_buffer_pct"] == pytest.approx(0.0)
-    assert economics["margin_required_estimate"] == pytest.approx(17721.61)
+    assert economics["margin_required_estimate"] is None
     assert economics["radius_source"] == "policy_default"
     assert economics["radius_pct"] == pytest.approx(15.0)
     assert economics["model_version"] == MOEX_CONTRACT_ECONOMICS_MODEL_VERSION
     assert economics["buffer_policy_version"] == MOEX_MARGIN_BUFFER_POLICY_VERSION
 
 
-def test_official_initial_margin_is_canonical_without_buffer() -> None:
+def test_undated_official_observation_cannot_supply_margin() -> None:
     economics = compute_contract_economics(
         contract_id="BRN6",
         instrument_id="FUT_BR",
@@ -150,45 +153,163 @@ def test_official_initial_margin_is_canonical_without_buffer() -> None:
 
     assert economics["margin_formula_base"] == pytest.approx(8110.3256676)
     assert economics["margin_radius_adjusted"] == pytest.approx(10137.9070845)
-    assert economics["margin_required_no_buffer"] == pytest.approx(1_000.0)
+    assert economics["margin_required_no_buffer"] is None
     assert economics["margin_buffer_pct"] == pytest.approx(0.0)
-    assert economics["margin_required_estimate"] == pytest.approx(1_000.0)
-    assert economics["model_quality"] == "official_initial_margin"
+    assert economics["margin_required_estimate"] is None
+    assert economics["model_quality"] == "unavailable"
+
+
+def _br_packet_inputs():
+    # Historical exchange amounts, synthetic availability for the as-of tests.
+    source = {
+        "contract_id": "BRQ6",
+        "assetcode": "BR",
+        "clearing_type": "mc",
+        "economics_session_date": "2026-06-30",
+        "effective_session_date": "2026-07-01",
+    }
+    start = "2026-07-01T09:00:00+03:00"
+    end = "2026-07-01T23:50:00+03:00"
+    state = dict(
+        source,
+        effective_from=start,
+        effective_to=end,
+        published_at="2026-07-01T08:55:00+03:00",
+        observed_at="2026-07-01T08:56:00+03:00",
+        source_hash="a" * 64,
+    )
+    funds = dict(
+        source,
+        instrument_id="FUT_BR",
+        effective_from_ts=start,
+        effective_to_ts=end,
+        expiration_date="2026-08-03",
+        min_step=0.01,
+        lot_volume=10,
+        fx_rate_to_rub=78.2696,
+        last_settle_price=73.84,
+        mr1=0.18,
+        radius_pct=15,
+        maturity_rank=2,
+        days_to_expiry=34,
+        quote_currency="USD",
+        official_initial_margin=999999,
+        official_step_price=7.82696,
+        source_flags={
+            "effective_session_source": "canonical_session_calendar",
+            "margin_session_end": "2026-07-01T20:50:00.000000Z",
+            "contract_available_ts": start,
+            "fx_capture_ts": start,
+            "fx_available_ts": "2026-06-30T19:00:00+03:00",
+            "risk_available_from_ts": start,
+        },
+    )
+    scenario = dict(
+        state,
+        kind="scenario",
+        maturity_rank=2,
+        last_trade_date="2026-08-03",
+        normalized_spot=72.558757,
+        mr_base=0.18,
+        mr_current=0.18,
+        center=73.84,
+        ir_up=0.1,
+        ir_down=0.1,
+        addon_up=0.011,
+        addon_down=0.011,
+        settle=73.84,
+        min_step=0.01,
+        step_price_rub=7.82696,
+        radius_pct=15,
+    )
+    official = dict(
+        state,
+        kind="official",
+        imtime="2026-07-01T08:54:00+03:00",
+        initial_margin=13184.64,
+        source_hash="b" * 64,
+    )
+    return funds, scenario, official
+
+
+def test_second_expiry_uses_scenario_then_published_official_without_backfill():
+    inputs, scenario, official = _br_packet_inputs()
+    official["observed_at"] = "2026-07-01T09:30:00+03:00"
+    packet = json.dumps([official, scenario])
+    row = compute_contract_economics(**inputs, margin_packet=packet)
+    assert row["model_quality"] == "scenario_no_k"
+    assert row["official_initial_margin"] is None
+    assert row["margin_required_estimate"] == pytest.approx(13184.6359, abs=0.0001)
+    assert row["margin_required_no_buffer"] == row["margin_required_estimate"]
+    assert row["margin_calibration_factor"] is None
+    assert (
+        row["source_document_hashes_json"]["margin_states"]
+        == hashlib.sha256(packet.encode()).hexdigest()
+    )
+    a, b = row["source_flags_json"]["margin_timeline"]
+    assert a["end_us"] == b["start_us"]
+    assert b["amount"] == 13184.64
+    assert b["quality"] == "official_initial_margin"
 
 
 @pytest.mark.parametrize(
-    "start,publication,expected",
+    "flag,invalid",
     [
-        ("2026-07-09T19:00:00Z", "2026-07-09T22:00:00+03:00", 1000.0),
-        ("2026-07-09T19:00:00Z", "2026-07-09T22:00:01+03:00", None),
-        ("2026-07-09T19:00:00Z", None, None),
-        (None, "2026-07-09T21:59:59+03:00", None),
+        ("contract_available_ts", "2026-07-01T06:00:01Z"),
+        ("effective_session_source", "calendar_day_fallback"),
+        ("margin_session_end", None),
+        ("margin_session_end", "2026-07-02T06:00:00.000000Z"),
+        ("execution_admissible", False),
+        ("fx_capture_ts", None),
+        ("fx_capture_ts", "2026-06-30T15:59:59Z"),
+        ("fx_available_ts", "2026-07-01T06:00:01Z"),
     ],
 )
-def test_official_margin_requires_an_observable_decision_cutoff(start, publication, expected):
-    result = compute_contract_economics(
-        contract_id="BRN6",
-        instrument_id="FUT_BR",
-        economics_session_date="2026-07-09",
-        effective_from_ts=start,
-        min_step=0.01,
-        lot_volume=10,
-        fx_rate_to_rub=80,
-        last_settle_price=100,
-        mr1=0.12,
-        radius_pct=15,
-        maturity_rank=1,
-        days_to_expiry=7,
-        official_initial_margin=1000,
-        official_margin_available_ts=publication,
-        official_step_price=8,
-        quote_currency="USD",
+def test_unverified_spec_or_fx_cannot_supply_official_or_estimated_margin(flag, invalid):
+    inputs, scenario, official = _br_packet_inputs()
+    inputs["source_flags"][flag] = invalid
+    row = compute_contract_economics(**inputs, margin_packet=json.dumps([scenario, official]))
+    assert row["model_quality"] == "unavailable"
+    assert row["margin_required_estimate"] is None
+    assert row["source_flags_json"]["margin_timeline"] == []
+
+
+def test_price_interval_may_span_overnight_but_margin_stops_at_confirmed_close():
+    inputs, _, official = _br_packet_inputs()
+    inputs["effective_to_ts"] = official["effective_to"] = "2026-07-02T06:00:00Z"
+    inputs["source_flags"]["margin_session_end"] = "2026-07-01T20:50:00.000001Z"
+    row = compute_contract_economics(**inputs, margin_packet=json.dumps([official]))
+    assert row["effective_to_ts"] == inputs["effective_to_ts"]
+    assert row["source_flags_json"]["margin_timeline"][0]["end_us"] == 1_782_939_000_000_001
+
+
+def test_missing_quote_currency_cannot_bypass_fx_provenance():
+    inputs, _, official = _br_packet_inputs()
+    inputs.pop("quote_currency")
+    inputs["source_flags"].pop("fx_capture_ts")
+    row = compute_contract_economics(**inputs, margin_packet=json.dumps([official]))
+    assert row["model_quality"] == "unavailable"
+
+
+@pytest.mark.parametrize("missing", ["radius", "available_at"])
+def test_unproved_scenario_inputs_block_only_estimates(missing):
+    inputs, scenario, official = _br_packet_inputs()
+    if missing == "radius":
+        inputs["radius_pct"] = None
+    else:
+        inputs["source_flags"]["risk_available_from_ts"] = "2026-07-01T06:00:01Z"
+    assert (
+        compute_contract_economics(**inputs, margin_packet=json.dumps([scenario]))[
+            "margin_required_estimate"
+        ]
+        is None
     )
-    assert result["margin_required_estimate"] == expected
-    assert result["model_quality"] == ("official_initial_margin" if expected else "unavailable")
+    actual = compute_contract_economics(**inputs, margin_packet=json.dumps([official]))
+    assert actual["model_quality"] == "official_initial_margin"
+    assert actual["official_initial_margin"] == actual["margin_required_estimate"] == 13184.64
 
 
-def test_historical_margin_uses_asset_rank_calibration_without_buffer() -> None:
+def test_historical_margin_rejects_even_timely_rank_calibration() -> None:
     economics = compute_contract_economics(
         contract_id="BRN4",
         instrument_id="FUT_BR",
@@ -215,15 +336,12 @@ def test_historical_margin_uses_asset_rank_calibration_without_buffer() -> None:
         margin_calibration_source="latest_official_nearest_rank",
     )
 
-    expected = 82.84 * 8.90658 / 0.01 * 0.12 * 1.15 * 1.2
-    assert economics["margin_calibration_factor"] == pytest.approx(1.2)
-    assert economics["margin_calibration_as_of_date"] == "2024-06-14"
-    assert economics["margin_calibration_rank"] == 2
-    assert economics["margin_calibration_source"] == "latest_official_nearest_rank"
-    assert economics["margin_required_no_buffer"] == pytest.approx(expected)
-    assert economics["margin_buffer_pct"] == pytest.approx(0.0)
-    assert economics["margin_required_estimate"] == pytest.approx(expected)
-    assert economics["model_quality"] == "calibrated_nearest_rank"
+    for field in ("factor", "as_of_date", "rank", "source"):
+        assert economics["margin_calibration_" + field] is None
+    assert economics["margin_required_no_buffer"] is None
+    assert economics["margin_buffer_pct"] == 0.0
+    assert economics["margin_required_estimate"] is None
+    assert economics["model_quality"] == "unavailable"
 
 
 @pytest.mark.parametrize(
@@ -335,7 +453,7 @@ def test_si_step_price_does_not_multiply_lot_volume_or_fx() -> None:
     assert economics["tick_value_currency"] == pytest.approx(1.0)
     assert economics["margin_formula_base"] == pytest.approx(11_613.9)
     assert economics["margin_radius_adjusted"] == pytest.approx(13_355.985)
-    assert economics["margin_required_estimate"] == pytest.approx(12_316.83)
+    assert economics["margin_required_estimate"] is None
 
 
 def test_pure_rub_contract_does_not_apply_currency_radius() -> None:
@@ -369,7 +487,7 @@ def test_pure_rub_contract_does_not_apply_currency_radius() -> None:
     assert economics["radius_source"] == "not_applicable_pure_rub"
     assert economics["margin_formula_base"] == pytest.approx(10.0)
     assert economics["margin_radius_adjusted"] == pytest.approx(10.0)
-    assert economics["margin_required_estimate"] == pytest.approx(10.0)
+    assert economics["margin_required_estimate"] is None
 
 
 def test_canonical_margin_buffer_policy_is_zero() -> None:

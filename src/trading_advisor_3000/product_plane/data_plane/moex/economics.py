@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from numbers import Real
 from typing import Any
@@ -11,6 +11,7 @@ from typing import Any
 from trading_advisor_3000.product_plane.common.economics_contract import (
     MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
 )
+from trading_advisor_3000.product_plane.common.margin_policy import evaluate_margin
 from trading_advisor_3000.product_plane.data_plane.schemas.delta import (
     historical_data_delta_schema_manifest,
 )
@@ -400,6 +401,23 @@ def margin_buffer_pct(
     return 0.0
 
 
+def _observed_at(value: object) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return stamp.astimezone(UTC) if stamp.tzinfo else None
+
+
+def _margin_end(flags, session, price_end) -> datetime | None:
+    """The calendar owner emits min(next opening, session close + 1 µs)."""
+    end = _observed_at(flags.get("margin_session_end"))
+    if not end or not price_end or end > price_end:
+        return None
+    local_close = (end - timedelta(microseconds=1)).astimezone(timezone(timedelta(hours=3)))
+    return end if local_close.date().isoformat() == str(session) else None
+
+
 def compute_contract_economics(
     *,
     contract_id: str,
@@ -414,12 +432,13 @@ def compute_contract_economics(
     radius_pct: object | None,
     maturity_rank: int | None,
     days_to_expiry: int | None,
-    quote_currency: str | None = "RUB",
+    quote_currency: str | None = None,
     clearing_type: str = "mc",
     assetcode: str | None = None,
     moex_secid: str | None = None,
     official_step_price: object | None = None,
     contract_parameter_regime: MoexContractParameterRegime | None = None,
+    margin_packet: str | None = None,
     official_margin_available_ts: str | None = None,
     margin_calibration_available_ts: str | None = None,
     margin_calibration_assetcode: str | None = None,
@@ -447,7 +466,6 @@ def compute_contract_economics(
     fx_rate_value = _as_positive_float(fx_rate_to_rub, field_name="FX rate")
     settle_value = _as_positive_float(last_settle_price, field_name="LASTSETTLEPRICE")
     mr1_value = _as_positive_float(mr1, field_name="MR1")
-    official_margin = _as_float(official_initial_margin, field_name="INITIALMARGIN", required=False)
     official_step = _as_positive_float(official_step_price, field_name="STEPPRICE")
     resolved_assetcode = _normalized_assetcode(resolved_instrument_id, assetcode)
     resolved_quote_currency = (quote_currency or "RUB").strip().upper() or "RUB"
@@ -495,13 +513,8 @@ def compute_contract_economics(
         tick_value_currency = rule.tick_value_quote
     margin_formula_base = settle_value * (step_price_rub / min_step_value) * mr1_value
     margin_radius_adjusted = margin_formula_base * (1.0 + radius_value / 100.0)
-    calibration_factor = _as_float(
-        margin_calibration_factor,
-        field_name="margin_calibration_factor",
-        required=False,
-    )
-    if calibration_factor is not None and calibration_factor <= 0:
-        raise ValueError("margin_calibration_factor must be > 0 for MOEX contract economics")
+    # Keep the legacy keyword ABI for callers forwarding archived records.
+    # Neither a bare ISS field nor a donor ratio is proof of a margin interval.
     session_date_text = (
         economics_session_date.isoformat()
         if isinstance(economics_session_date, date)
@@ -517,84 +530,6 @@ def compute_contract_economics(
         if isinstance(expiration_date, date)
         else (str(expiration_date) if expiration_date else None)
     )
-    calibration_as_of_text = (
-        margin_calibration_as_of_date.isoformat()
-        if isinstance(margin_calibration_as_of_date, date)
-        else str(margin_calibration_as_of_date)
-        if margin_calibration_as_of_date
-        else None
-    )
-    effective_from = effective_from_ts
-
-    def instant(stamp: str) -> datetime:
-        dt = datetime.fromisoformat(stamp)
-        if dt.tzinfo is None:
-            raise ValueError("MOEX margin publication and effective times require UTC offsets")
-        return dt.astimezone(UTC)
-
-    cutoff = instant(effective_from) if effective_from else None
-    session = date.fromisoformat(session_date_text)
-    active = date.fromisoformat(effective_session_text)
-    valid = (
-        cutoff is not None
-        and (not effective_to_ts or cutoff < instant(effective_to_ts))
-        and session <= active
-        and (
-            active <= date.fromisoformat(expiration_date_text)
-            if expiration_date_text
-            else days_to_expiry is not None and (active - session).days <= days_to_expiry
-        )
-        and bool(clearing_type.strip())
-    )
-    if not (
-        valid
-        and official_margin is not None
-        and official_margin > 0
-        and official_margin_available_ts
-        and instant(official_margin_available_ts) <= cutoff
-    ):
-        official_margin = None
-    # The helper accepts a preselected donor only. Spark owns matching the
-    # complete dated regime and proving that no better eligible rank exists.
-    expected_source = (
-        "latest_official_asset_rank"
-        if maturity_rank == margin_calibration_rank
-        else "latest_official_nearest_rank"
-    )
-    if not (
-        valid
-        and official_margin is None
-        and calibration_factor is not None
-        and calibration_as_of_text == session_date_text
-        and margin_calibration_available_ts
-        and instant(margin_calibration_available_ts) <= cutoff
-        and (margin_calibration_assetcode or "").strip().upper() == resolved_assetcode
-        and (margin_calibration_clearing_type or "").strip().lower()
-        == clearing_type.strip().lower()
-        and maturity_rank is not None
-        and maturity_rank > 0
-        and margin_calibration_rank is not None
-        and margin_calibration_rank > 0
-        and margin_calibration_source == expected_source
-        and 0 < margin_radius_adjusted * calibration_factor < math.inf
-    ):
-        calibration_factor = None
-        calibration_as_of_text = None
-        margin_calibration_rank = None
-        margin_calibration_source = None
-    if official_margin is not None:
-        margin_required_no_buffer = official_margin
-        model_quality = "official_initial_margin"
-    elif calibration_factor is not None:
-        margin_required_no_buffer = margin_radius_adjusted * calibration_factor
-        model_quality = (
-            "calibrated_nearest_rank"
-            if margin_calibration_source == "latest_official_nearest_rank"
-            else "calibrated_asset_rank"
-        )
-    else:
-        margin_required_no_buffer = None
-        model_quality = "unavailable"
     buffer_pct = margin_buffer_pct(
         instrument_id=resolved_instrument_id,
         quote_currency=quote_currency,
@@ -608,13 +543,13 @@ def compute_contract_economics(
         resolved_source_flags["step_price_rule_source_document_id"] = (
             contract_parameter_regime.source_document_id
         )
-    if official_margin is not None:
-        resolved_source_flags["official_margin_available_ts"] = official_margin_available_ts
-    if calibration_factor is not None:
-        resolved_source_flags["margin_calibration_available_ts"] = margin_calibration_available_ts
-    resolved_source_flags.setdefault("radius_source", radius_source)
+    resolved_source_flags.pop("margin_calibration_available_ts", None)
+    resolved_source_flags.pop("official_margin_available_ts", None)
+    resolved_source_flags["radius_source"] = radius_source
     resolved_source_flags.setdefault("step_price_source", "moex_stepprice")
-    return {
+    hashes = dict(source_document_hashes or {})
+    hashes.pop("margin_states", None)
+    row: dict[str, object] = {
         "contract_id": resolved_contract_id,
         "instrument_id": resolved_instrument_id,
         "moex_secid": (moex_secid or resolved_contract_id).strip(),
@@ -622,7 +557,7 @@ def compute_contract_economics(
         "economics_session_date": session_date_text,
         "effective_session_date": effective_session_text,
         "clearing_type": clearing_type.strip().lower() or "mc",
-        "effective_from_ts": effective_from,
+        "effective_from_ts": effective_from_ts,
         "effective_to_ts": effective_to_ts,
         "min_step": min_step_value,
         "lot_volume": lot_volume_value,
@@ -631,30 +566,66 @@ def compute_contract_economics(
         "tick_value_currency": tick_value_currency,
         "step_price_rub": step_price_rub,
         "official_step_price": official_step,
-        "official_initial_margin": official_margin,
         "last_settle_price": settle_value,
         "mr1": mr1_value,
         "radius_pct": radius_value,
         "radius_source": radius_source,
         "margin_formula_base": margin_formula_base,
         "margin_radius_adjusted": margin_radius_adjusted,
-        "margin_calibration_factor": calibration_factor,
-        "margin_calibration_as_of_date": calibration_as_of_text,
-        "margin_calibration_rank": margin_calibration_rank,
-        "margin_calibration_source": margin_calibration_source,
-        "margin_required_no_buffer": margin_required_no_buffer,
+        "margin_calibration_factor": None,
+        "margin_calibration_as_of_date": None,
+        "margin_calibration_rank": None,
+        "margin_calibration_source": None,
         "margin_buffer_pct": buffer_pct,
-        "margin_required_estimate": margin_required_no_buffer,
         "maturity_rank": maturity_rank,
         "days_to_expiry": days_to_expiry,
         "expiration_date": expiration_date_text,
         "model_version": MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
         "buffer_policy_version": MOEX_MARGIN_BUFFER_POLICY_VERSION,
-        "model_quality": model_quality,
         "source_flags_json": resolved_source_flags,
-        "source_document_hashes_json": dict(source_document_hashes or {}),
+        "source_document_hashes_json": hashes,
         "created_at": _utc_now_iso(),
     }
+    start = _observed_at(effective_from_ts)
+    end = _margin_end(resolved_source_flags, effective_session_text, _observed_at(effective_to_ts))
+    spec = _observed_at(resolved_source_flags.get("contract_available_ts"))
+    fixing = _observed_at(resolved_source_flags.get("fx_available_ts"))
+    received = _observed_at(resolved_source_flags.get("fx_capture_ts"))
+    risk = _observed_at(resolved_source_flags.get("risk_available_from_ts"))
+    spec_known = bool(
+        start
+        and end
+        and spec
+        and spec <= start < end
+        and effective_session_date
+        and expiration_date_text
+        and date.fromisoformat(session_date_text)
+        <= date.fromisoformat(effective_session_text)
+        <= date.fromisoformat(expiration_date_text)
+        and clearing_type.strip().lower() == "mc"
+        and (quote_currency or "").strip()
+        and (moex_secid is None or moex_secid.strip() == resolved_contract_id)
+        and resolved_source_flags.get("execution_admissible", True) is True
+        and resolved_source_flags.get("effective_session_source")
+        in ("canonical_session_calendar", "canonical_session_intervals")
+        and (
+            resolved_quote_currency == "RUB"
+            or (fixing and received and fixing <= received <= start)
+        )
+    )
+    risk_known = bool(start and risk and risk <= start and radius_source != "policy_default")
+    context = dict(row, spec_known=spec_known, risk_known=risk_known, effective_to_ts=end)
+    result = evaluate_margin(context, margin_packet)
+    resolved_source_flags["margin_timeline"] = result["margin_timeline"]
+    if result["margin_states_hash"]:
+        hashes["margin_states"] = result["margin_states_hash"]
+    row.update(
+        official_initial_margin=result["official_initial_margin"],
+        margin_required_no_buffer=result["margin_required_no_buffer"],
+        margin_required_estimate=result["margin_required_no_buffer"],
+        model_quality=result["model_quality"],
+    )
+    return row
 
 
 def moex_economics_store_contract() -> dict[str, dict[str, Any]]:

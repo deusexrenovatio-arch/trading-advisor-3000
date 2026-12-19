@@ -18,6 +18,9 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from trading_advisor_3000.dagster_defs import execute_moex_baseline_update_job  # noqa: E402
+from trading_advisor_3000.product_plane.data_plane.moex.baseline_update import (  # noqa: E402
+    margin_state_options,
+)
 from trading_advisor_3000.product_plane.data_plane.moex.storage_roots import (  # noqa: E402
     CANONICAL_BASELINE_ROOT_RELATIVE_PATH,
     MOEX_HISTORICAL_DATA_ROOT_ENV,
@@ -197,7 +200,17 @@ def main() -> None:
         help="Required for --profile product-runtime so verification runs cannot accidentally mutate the stable product staging root.",
     )
     parser.add_argument("--raise-on-error", action="store_true")
+    parser.add_argument("--margin-states-path", type=Path)
+    parser.add_argument("--margin-states-sha256")
     args = parser.parse_args()
+    try:
+        states = margin_state_options(
+            args.margin_states_path.resolve() if args.margin_states_path is not None else None,
+            args.margin_states_sha256,
+            preflight=True,
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(f"margin states: {exc}")
 
     profile = str(args.profile)
     if profile == PROFILE_PRODUCT_RUNTIME and not args.allow_product_runtime_write:
@@ -246,6 +259,7 @@ def main() -> None:
         expand_contract_chain=not bool(args.no_expand_contract_chain),
         coverage_mode=str(args.coverage_mode),
         raise_on_error=bool(args.raise_on_error),
+        **states,
     )
     if seed_report is not None:
         report["seed"] = seed_report

@@ -55,6 +55,9 @@ _CANONICAL_MERGE_KEYS = {
 
 # This is the ordered JSON shape emitted by _economics_frame. The exact
 # round trip limits equivalence to complete, unambiguous producer flags.
+_MARGIN_TIMELINE_SCHEMA = (
+    "array<struct<start_us:bigint,end_us:bigint,amount:double,quality:string,source_hash:string>>"
+)
 _ECONOMICS_FLAGS_SCHEMA = (
     "radius_source STRING, risk_session_date STRING, risk_available_from_ts STRING, "
     "risk_selection STRING, fx_pair STRING, step_price_source STRING, "
@@ -62,7 +65,7 @@ _ECONOMICS_FLAGS_SCHEMA = (
     "step_price_rule_source_document_id STRING, step_price_rule_min_step DOUBLE, "
     "step_price_rule_lot_volume DOUBLE, step_price_rule_tick_value_quote DOUBLE, "
     "effective_session_source STRING, contract_available_ts STRING, fx_available_ts STRING, "
-    "fx_capture_ts STRING"
+    "fx_capture_ts STRING, margin_session_end STRING, margin_timeline " + _MARGIN_TIMELINE_SCHEMA
 )
 _NATIVE_RULE_ID = r"\A([A-Za-z0-9._]+)-native-history-([0-9]{4}-[0-9]{2}-[0-9]{2})\z"
 
@@ -523,6 +526,25 @@ def _contract_specs_frame(spark: object, table_path: Path, *, source_version: in
 
     raw = read_spark_delta(spark, table_path, version=source_version)
     assetcode = F.upper(_column_or_json(raw, "assetcode", "asset_code", "ASSETCODE"))
+    raw_currency = F.upper(
+        F.trim(_column_or_json(raw, "quote_currency", "CURRENCYID", "currencyid"))
+    )
+    matdate = F.to_date(_column_or_json(raw, "MATDATE", "matdate"))
+    trade = F.to_date(_optional_column(raw, "last_trade_date"))
+    # Old baseline rows copied MATDATE into last_trade_date. Recover actual
+    # last trading dates only from an explicit field or unambiguous source.
+    actual_last_trade = F.coalesce(
+        F.to_date(
+            _column_or_json(
+                raw,
+                "LASTTRADEDATE",
+                "lasttradedate",
+                "description.LASTTRADEDATE",
+                "last_trade_date",
+            )
+        ),
+        F.when(matdate.isNull() | (trade != matdate), trade),
+    )
     base = (
         raw.withColumn("contract_id", _column_or_json(raw, "moex_secid", "SECID", "secid"))
         .withColumn("moex_secid", F.col("contract_id"))
@@ -582,11 +604,12 @@ def _contract_specs_frame(spark: object, table_path: Path, *, source_version: in
                 "double"
             ),
         )
+        .withColumn("__raw_currency", raw_currency)
         .withColumn(
             "quote_currency",
             F.upper(
                 F.coalesce(
-                    _column_or_json(raw, "quote_currency", "CURRENCYID", "currencyid"),
+                    raw_currency,
                     F.when(
                         F.col("assetcode").isin(sorted(MOEX_FX_OR_USD_LINKED_ASSETS)),
                         F.lit("USD"),
@@ -594,17 +617,22 @@ def _contract_specs_frame(spark: object, table_path: Path, *, source_version: in
                 )
             ),
         )
+        .withColumn("__actual_last_trade", actual_last_trade)
         .withColumn(
             "expiration_date",
-            F.to_date(
-                F.coalesce(
-                    _optional_column(raw, "last_trade_date"),
-                    _optional_column(raw, "last_del_date"),
-                    _column_or_json(raw, "MATDATE", "matdate"),
-                )
+            F.coalesce(
+                F.col("__actual_last_trade"),
+                F.to_date(_optional_column(raw, "last_del_date")),
+                matdate,
             ),
         )
         .withColumn("contract_source_hash", F.col("source_document_hash"))
+        .withColumn(
+            "__execution_admitted",
+            F.col("execution_admissible").cast("boolean")
+            if "execution_admissible" in raw.columns
+            else F.lit(True),
+        )
         .withColumn("__contract_available_ts", _optional_column(raw, "fetched_at_utc", "timestamp"))
         .where(
             F.col("contract_id").isNotNull()
@@ -895,6 +923,16 @@ def _asset_risk_parameters_frame(spark: object, limits_path: Path, staticparams_
     )
 
 
+def _daily_calendar(spark, path):
+    from pyspark.sql import functions as F  # type: ignore[import-not-found]
+
+    calendar = read_spark_delta(spark, str(path))
+    if "timeframe" in calendar.columns:
+        # Weekly aggregates can start before or end after a clearing session.
+        calendar = calendar.where(F.col("timeframe").rlike(r"^(?:[1-9]\d*[mh]|1d)$"))
+    return calendar
+
+
 def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path: Path | None):
     from pyspark.sql import Window  # type: ignore[import-not-found]
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
@@ -911,11 +949,12 @@ def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path:
             )
             .withColumn("effective_session_source", F.lit("calendar_day_fallback"))
             .withColumn("__session_end", F.lit(None).cast("timestamp"))
+            .withColumn("__price_end", F.lit(None).cast("timestamp"))
         )
 
     spark = contract_specs.sparkSession
     calendar = (
-        read_spark_delta(spark, str(canonical_session_calendar_path))
+        _daily_calendar(spark, canonical_session_calendar_path)
         .select(
             F.col("instrument_id").alias("calendar_instrument_id"),
             F.col("session_date").alias("calendar_session_date"),
@@ -1015,10 +1054,14 @@ def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path:
             "__session_end",
             F.when(
                 ~calendar_gap_fallback & (F.col("__effective_from_ts") < F.col("__session_close")),
-                F.coalesce(
-                    "__next_open", F.col("__session_close") + F.expr("INTERVAL 1 MICROSECOND")
-                ),
+                F.least("__next_open", F.col("__session_close") + F.expr("INTERVAL 1 MICROSECOND")),
             ),
+        )
+        # A holding's price regime remains continuous through the overnight
+        # break. The separate margin receipt ends at this session's close.
+        .withColumn(
+            "__price_end",
+            F.when(F.col("__session_end").isNotNull(), F.coalesce("__next_open", "__session_end")),
         )
         .drop(
             "__session_close",
@@ -1032,141 +1075,118 @@ def _with_effective_sessions(contract_specs, *, canonical_session_calendar_path:
     )
 
 
-def _with_latest_margin_calibration(
-    economics, *, margin_calibration_as_of_date: date | None = None
-):
-    from pyspark.sql import Window  # type: ignore[import-not-found]
+_MARGIN_RESULT_SCHEMA = (
+    "struct<official_initial_margin:double,margin_required_no_buffer:double,"
+    "model_quality:string,margin_timeline:" + _MARGIN_TIMELINE_SCHEMA + ">"
+)
+
+
+def _with_margin_policy(economics, *, margin_packets=None):
+    """Value each contract independently. Raw INITIALMARGIN is never a receipt."""
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
-    # A configured pin restricts evidence. No source establishes that a
-    # coefficient survives its clearing/effective session. In particular a
-    # final NULL lead timestamp is not a licence to carry it indefinitely.
-    def finite_positive(value):
-        return (value > 0) & (value < float("inf"))
-
-    start, end = F.col("effective_from_ts"), F.col("effective_to_ts")
-    rank = F.col("maturity_rank")
-    official = F.col("official_initial_margin")
-    formula = F.col("margin_radius_adjusted")
-    session_end = _optional_column(economics, "__session_end", "timestamp")
-    valid = (
+    start = F.col("effective_from_ts")
+    end = F.least("effective_to_ts", "__session_end")
+    fx_known = (F.col("quote_currency") == "RUB") | (
+        (F.col("__fx_available_ts") <= F.col("__fx_capture_ts"))
+        & (F.col("__fx_capture_ts") <= start)
+    )
+    spec_known = (
         (F.col("__contract_available_ts") <= start)
-        # Replacing a whole trade_date can leave a late revision as the
-        # only observation. Its original fixing time alone cannot admit it.
-        & ((F.col("quote_currency") == "RUB") | (F.col("__fx_capture_ts") <= start))
-        & (_optional_column(economics, "effective_session_source") == "canonical_session_calendar")
-        & (session_end > start)
+        & F.col("__execution_admitted")
+        & fx_known
+        & (F.col("effective_session_source") == "canonical_session_calendar")
+        & (F.col("__session_end") > start)
+        & (end > start)
         & (F.col("expiration_date") >= F.col("effective_session_date"))
         & (F.col("economics_session_date") <= F.col("effective_session_date"))
-        & (end.isNull() | (start < end))
-        & (F.length(F.trim("assetcode")) > 0)
-        & (F.length(F.trim("clearing_type")) > 0)
-    )
-    valid_official = valid & finite_positive(official)
-    valid_formula = (
-        valid
         & (F.col("clearing_type") == "mc")
-        & finite_positive(formula)
-        & (F.col("__formula_available_ts") <= start)
-        & (rank > 0)
-        & finite_positive(F.col("min_step"))
-        & finite_positive(F.col("lot_volume"))
         & (F.length(F.trim("quote_currency")) > 0)
     )
-    if margin_calibration_as_of_date is not None:
-        valid_formula &= F.col("economics_session_date") == F.lit(margin_calibration_as_of_date)
+    for name in ("lot_volume", "min_step", "step_price_rub", "fx_rate_to_rub"):
+        spec_known = spec_known & (F.col(name) > 0) & (F.col(name) < float("inf"))
+    risk_known = (F.col("__formula_available_ts") <= start) & F.col("radius_source").isin(
+        "source", "not_applicable_pure_rub"
+    )
+    frame = economics.withColumn("effective_to_ts", F.coalesce("effective_to_ts", "__session_end"))
+    if margin_packets:
+        # Join on source and effective sessions. Send only the matching receipt
+        # and a compact daily row to workers, never the history of bars.
+        keys = ["contract_id", "economics_session_date", "effective_session_date"]
+        packets = economics.sparkSession.createDataFrame(
+            [
+                (cid, date.fromisoformat(d), date.fromisoformat(e), value)
+                for (cid, d, e), value in margin_packets.items()
+            ],
+            "contract_id string, economics_session_date date, "
+            "effective_session_date date, __margin_packet string",
+        )
+        if packets.join(frame.select(*keys), keys, "left_anti").limit(1).count():
+            raise ValueError("MOEX margin states outside canonical contract/session scope")
+        frame = frame.join(packets, keys, "left")
 
-    # Window the small daily chain rather than cross-joining all historical
-    # maturities. A candidate is ordered only by rank distance then lower rank.
-    keys = [
-        F.upper("assetcode"),
-        "economics_session_date",
-        "effective_session_date",
-        "clearing_type",
-        "quote_currency",
-        "min_step",
-        "lot_volume",
-    ]
-    donor = valid_official & valid_formula & finite_positive(official / formula)
-    daily = economics.withColumn(
-        "__margin_calibration_pair_rows",
-        F.count(F.when(donor, 1)).over(Window.partitionBy(*keys, rank)),
-    ).withColumn(
-        "__pairs",
-        F.collect_list(
+        @F.udf(_MARGIN_RESULT_SCHEMA)
+        def resolve(row, packet):
+            from trading_advisor_3000.product_plane.common.margin_policy import evaluate_margin
+
+            if packet is not None:
+                return evaluate_margin(row.asDict(), packet)
+            return None
+
+        context = F.struct(
+            *keys,
+            "assetcode",
+            "clearing_type",
+            "maturity_rank",
+            "min_step",
+            "step_price_rub",
+            "last_settle_price",
+            "quote_currency",
+            "expiration_date",
+            "mr1",
+            "radius_pct",
+            F.unix_micros(start).alias("effective_from_ts"),
+            F.unix_micros(end).alias("effective_to_ts"),
+            F.coalesce(spec_known, F.lit(False)).alias("spec_known"),
+            F.coalesce(risk_known, F.lit(False)).alias("risk_known"),
+        )
+        frame = frame.withColumn("__margin", resolve(context, "__margin_packet"))
+    else:
+        frame = frame.withColumn("__margin_packet", F.lit(None).cast("string")).withColumn(
+            "__margin", F.lit(None).cast(_MARGIN_RESULT_SCHEMA)
+        )
+
+    flags = F.from_json("source_flags_json", _ECONOMICS_FLAGS_SCHEMA)
+    if "__session_end" in economics.columns:
+        flags = flags.withField(
+            "margin_session_end",
             F.when(
-                donor,
-                F.struct(
-                    rank.alias("rank"),
-                    start.alias("start"),
-                    end.alias("end"),
-                    (official / formula).alias("factor"),
-                    F.col("__margin_calibration_pair_rows").alias("n"),
-                ),
-            )
-        ).over(Window.partitionBy(*keys)),
-    )
-    eligible = F.filter(
-        F.col("__pairs"), lambda p: (p.start <= start) & (p.end.isNull() | (start < p.end))
-    )
-    ordered = F.array_sort(
-        F.transform(
-            eligible,
-            lambda p: F.struct(
-                F.abs(rank - p.rank).alias("distance"), p.rank.alias("rank"), p.alias("pair")
+                F.col("__session_end").isNotNull(),
+                F.date_format(end, "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'"),
             ),
         )
+    hashes = F.from_json(
+        "source_document_hashes_json",
+        "contract STRING, fx STRING, limits STRING, staticparams STRING",
     )
-    selected = daily.withColumn(
-        "__selected",
-        F.when(
-            valid_formula & ~F.coalesce(valid_official, F.lit(False)) & (F.size(ordered) > 0),
-            F.element_at(ordered, 1).pair,
-        ),
-    ).withColumn(
-        "__pair",
-        F.when(
-            (F.col("__selected.n") == 1) & finite_positive(formula * F.col("__selected.factor")),
-            F.col("__selected"),
-        ),
-    )
-    pair = F.col("__pair")
-    exact = rank == pair.rank
-    required = F.when(valid_official, official).otherwise(formula * pair.factor)
-    return (
-        selected.withColumn("margin_required_estimate", required)
-        .withColumn("margin_required_no_buffer", F.col("margin_required_estimate"))
-        .withColumn("margin_buffer_pct", F.lit(0.0))
-        .withColumn("margin_calibration_factor", pair.factor.cast("double"))
-        .withColumn("margin_calibration_rank", pair.rank.cast("int"))
-        .withColumn(
-            "margin_calibration_as_of_date",
-            F.when(pair.isNotNull(), F.col("economics_session_date").cast("date")),
-        )
-        .withColumn(
-            "margin_calibration_source",
-            F.when(exact, "latest_official_asset_rank").when(
-                pair.isNotNull(), "latest_official_nearest_rank"
+    spans = F.coalesce(F.col("__margin.margin_timeline"), F.array().cast(_MARGIN_TIMELINE_SCHEMA))
+    return frame.withColumns(
+        {
+            "margin_required_estimate": F.col("__margin.margin_required_no_buffer"),
+            "margin_required_no_buffer": F.col("__margin.margin_required_no_buffer"),
+            "margin_buffer_pct": F.lit(0.0),
+            "margin_calibration_factor": F.lit(None).cast("double"),
+            "margin_calibration_rank": F.lit(None).cast("int"),
+            "margin_calibration_as_of_date": F.lit(None).cast("date"),
+            "margin_calibration_source": F.lit(None).cast("string"),
+            "model_quality": F.coalesce(F.col("__margin.model_quality"), F.lit("unavailable")),
+            "official_initial_margin": F.col("__margin.official_initial_margin"),
+            "source_flags_json": F.to_json(flags.withField("margin_timeline", spans)),
+            "source_document_hashes_json": F.to_json(
+                hashes.withField("margin_states", F.sha2("__margin_packet", 256))
             ),
-        )
-        .withColumn(
-            "model_quality",
-            F.when(valid_official, "official_initial_margin")
-            .when(exact, "calibrated_asset_rank")
-            .when(pair.isNotNull(), "calibrated_nearest_rank")
-            .otherwise("unavailable"),
-        )
-        .withColumn("official_initial_margin", F.when(valid_official, official))
-        .withColumn(
-            "effective_to_ts",
-            F.least(
-                end,
-                pair.end,
-                F.when(valid_official | pair.isNotNull(), session_end),
-            ),
-        )
-        .drop("__pairs", "__selected", "__pair")
-    )
+        }
+    ).drop("__margin", "__margin_packet")
 
 
 def _filter_non_session_contract_specs(
@@ -1206,7 +1226,7 @@ def _filter_non_session_contract_specs(
     if canonical_session_calendar_path is not None:
         spark = contract_specs.sparkSession
         session_dates = (
-            read_spark_delta(spark, str(canonical_session_calendar_path))
+            _daily_calendar(spark, canonical_session_calendar_path)
             .select("instrument_id", F.col("session_date").alias("trade_date"))
             .where(F.col("trade_date").isNotNull())
             .distinct()
@@ -1252,7 +1272,7 @@ def _economics_frame(
     risk_parameters,
     *,
     canonical_session_calendar_path: Path | None = None,
-    margin_calibration_as_of_date: date | None = None,
+    margin_packets: Mapping[tuple[str, str, str], str] | None = None,
     additional_contract_parameter_regimes: tuple[MoexContractParameterRegime, ...] = (),
 ):
     from pyspark.sql import Window  # type: ignore[import-not-found]
@@ -1267,17 +1287,6 @@ def _economics_frame(
     contract_specs = _with_effective_sessions(
         contract_specs,
         canonical_session_calendar_path=canonical_session_calendar_path,
-    )
-    # Do not let a contract disclosed after the cutoff change the relative
-    # ranks of contracts whose specifications were available at the time.
-    timely = (F.col("__contract_available_ts") <= F.col("effective_from_ts")) & (
-        F.col("expiration_date") >= F.col("effective_session_date")
-    )
-    rank_window = Window.partitionBy("assetcode", "trade_date").orderBy(
-        timely.desc_nulls_last(), "expiration_date", "contract_id"
-    )
-    contract_specs = contract_specs.withColumn(
-        "maturity_rank", F.when(timely, F.dense_rank().over(rank_window))
     )
     fx_priority = (
         F.when(F.col("clearing_type") == F.lit("tc"), F.lit(1))
@@ -1490,6 +1499,26 @@ def _economics_frame(
         F.abs(F.col("spec.lot_volume") - F.col("rule.rule_lot_volume")) <= F.lit(1e-12)
     )
     rule_parameters_match = rule_min_step_matches & rule_lot_volume_matches
+    # Rank only known, unexpired contracts. Guessed currencies and delivery
+    # dates remain diagnostic and cannot create eligibility for a sibling.
+    timely = (
+        F.col("spec.__execution_admitted")
+        & (F.col("spec.__contract_available_ts") <= F.col("spec.effective_from_ts"))
+        & (F.col("spec.__actual_last_trade") >= F.col("spec.effective_session_date"))
+        & F.when(
+            uses_rule,
+            rule_parameters_match
+            & (F.col("spec.effective_session_date") <= F.col("rule.rule_effective_to"))
+            & (
+                F.col("spec.__raw_currency").isNull()
+                | (F.col("spec.__raw_currency") == F.col("rule.rule_quote_currency"))
+            ),
+        ).otherwise(F.col("spec.__raw_currency").rlike(r"^[A-Z]{3}\z"))
+    )
+    rank_window = Window.partitionBy("spec.assetcode", "spec.trade_date").orderBy(
+        timely.desc_nulls_last(), "spec.__actual_last_trade", "spec.contract_id"
+    )
+    joined = joined.withColumn("maturity_rank", F.when(timely, F.dense_rank().over(rank_window)))
     # MOEX STEPPRICE and step_price_clr have scale 5. Decimal multiplication
     # avoids binary tie drift, e.g. 0.01 * 83.7995 rounds up to 0.83800.
     rule_step_price_rub = F.when(
@@ -1655,7 +1684,7 @@ def _economics_frame(
         .otherwise(F.coalesce(F.col("fx.clearing_type"), F.lit("mc")))
         .alias("clearing_type"),
         "effective_from_ts",
-        "effective_to_ts",
+        F.least("effective_to_ts", "spec.__price_end").alias("effective_to_ts"),
         F.col("spec.min_step").alias("min_step"),
         F.col("spec.lot_volume").alias("lot_volume"),
         resolved_quote_currency.alias("quote_currency"),
@@ -1677,6 +1706,8 @@ def _economics_frame(
         F.col("spec.effective_session_source").alias("effective_session_source"),
         F.col("spec.__contract_available_ts").alias("__contract_available_ts"),
         fx_capture.alias("__fx_capture_ts"),
+        fx_available.alias("__fx_available_ts"),
+        timely.alias("__execution_admitted"),
         F.when(
             fx_available.isNotNull() & F.col("risk.__risk_available_from_ts").isNotNull(),
             F.greatest(
@@ -1685,7 +1716,7 @@ def _economics_frame(
                 F.col("spec.__contract_available_ts"),
             ),
         ).alias("__formula_available_ts"),
-        F.col("spec.maturity_rank").cast("int").alias("maturity_rank"),
+        F.col("maturity_rank").cast("int").alias("maturity_rank"),
         F.col("days_to_expiry").alias("days_to_expiry"),
         F.col("spec.expiration_date").alias("expiration_date"),
         F.lit(MOEX_CONTRACT_ECONOMICS_MODEL_VERSION).alias("model_version"),
@@ -1706,9 +1737,7 @@ def _economics_frame(
         rule_validation_relative_error.alias("__step_price_rule_validation_relative_error"),
         F.current_timestamp().alias("created_at"),
     )
-    return _with_latest_margin_calibration(
-        uncalibrated, margin_calibration_as_of_date=margin_calibration_as_of_date
-    )
+    return _with_margin_policy(uncalibrated, margin_packets=margin_packets)
 
 
 def _missing_input_counts(economics) -> dict[str, int]:
@@ -1740,12 +1769,7 @@ def _missing_input_counts(economics) -> dict[str, int]:
     return {key: int(missing[key] or 0) for key in missing.asDict()}
 
 
-def _fail_closed_on_missing_inputs(
-    economics,
-    *,
-    allow_calibrated_latest_margin: bool = False,
-    margin_calibration_as_of_date: date | None = None,
-) -> tuple[dict[str, int], dict[str, int]]:
+def _fail_closed_on_missing_inputs(economics) -> tuple[dict[str, int], dict[str, int]]:
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
     historical_missing_counts = _missing_input_counts(economics)
@@ -1760,32 +1784,8 @@ def _fail_closed_on_missing_inputs(
     offenders = [
         f"{key}={value}"
         for key, value in latest_missing_counts.items()
-        if value
-        and key != "OFFICIAL_STEPPRICE"
-        and not (allow_calibrated_latest_margin and key == "INITIALMARGIN")
+        if value and key not in {"OFFICIAL_STEPPRICE", "INITIALMARGIN"}
     ]
-    if allow_calibrated_latest_margin:
-        if margin_calibration_as_of_date is None:
-            raise ValueError("historical margin mode requires an explicit calibration date")
-        modeled_latest = economics.where(
-            (F.col("economics_session_date") == F.lit(latest_session_date))
-            & ~F.coalesce(F.col("official_initial_margin") > F.lit(0.0), F.lit(False))
-        )
-        valid_model = (
-            F.col("model_quality").isin("calibrated_asset_rank", "calibrated_nearest_rank")
-            & (F.col("margin_calibration_as_of_date") == F.lit(margin_calibration_as_of_date))
-            & (F.col("margin_calibration_as_of_date") == F.col("economics_session_date"))
-            & (F.col("margin_calibration_factor") > F.lit(0.0))
-            & (F.col("margin_calibration_factor") < F.lit(float("inf")))
-            & (F.col("margin_required_estimate") > F.lit(0.0))
-            & (F.col("margin_required_estimate") < F.lit(float("inf")))
-            & F.col("margin_calibration_source").isin(
-                "latest_official_asset_rank", "latest_official_nearest_rank"
-            )
-        )
-        invalid_model_rows = modeled_latest.where(~F.coalesce(valid_model, F.lit(False))).count()
-        if invalid_model_rows:
-            offenders.append(f"CALIBRATED_INITIALMARGIN={invalid_model_rows}")
     if offenders:
         raise RuntimeError(
             "MOEX contract economics latest session missing required inputs: "
@@ -1946,83 +1946,80 @@ def _fail_closed_on_invalid_intervals(economics) -> dict[str, int]:
     return interval_counts
 
 
-def _margin_calibration_report(economics) -> dict[str, object]:
+def _margin_report(economics) -> dict[str, int]:
+    """Unavailable is a valid, non-tradable interval. Calibration is never valid."""
     from pyspark.sql import functions as F  # type: ignore[import-not-found]
 
-    counts = economics.agg(
-        F.max("margin_calibration_as_of_date").alias("margin_calibration_as_of_date"),
-        F.sum(
-            F.when(F.col("model_quality") == F.lit("official_initial_margin"), 1).otherwise(0)
-        ).alias("official_margin_rows"),
-        F.sum(
-            F.when(
-                F.col("model_quality").isin(
-                    "calibrated_asset_rank",
-                    "calibrated_nearest_rank",
-                ),
-                1,
-            ).otherwise(0)
-        ).alias("calibrated_margin_rows"),
-        F.sum(
-            F.when(
-                F.col("margin_calibration_source") == F.lit("latest_official_asset_rank"),
-                1,
-            ).otherwise(0)
-        ).alias("exact_rank_calibration_rows"),
-        F.sum(
-            F.when(
-                F.col("margin_calibration_source") == F.lit("latest_official_nearest_rank"),
-                1,
-            ).otherwise(0)
-        ).alias("nearest_rank_calibration_rows"),
-        F.sum(
-            F.when(
-                (
-                    F.col("official_initial_margin").isNull()
-                    | (F.col("official_initial_margin") <= F.lit(0.0))
-                )
-                & (F.col("margin_radius_adjusted") > F.lit(0.0))
-                & F.col("margin_calibration_factor").isNull(),
-                1,
-            ).otherwise(0)
-        ).alias("margin_calibration_unavailable_rows"),
-        F.sum(F.when(F.abs(F.col("margin_buffer_pct")) > F.lit(1e-12), 1).otherwise(0)).alias(
-            "nonzero_margin_buffer_rows"
+    quality = F.col("model_quality")
+    amount = F.col("margin_required_estimate")
+    official = F.col("official_initial_margin")
+    timeline = F.from_json("source_flags_json", _ECONOMICS_FLAGS_SCHEMA).margin_timeline
+    first = F.get(timeline, 0)
+    start = F.unix_micros(F.col("effective_from_ts"))
+    opening = (first.start_us == start) & (first.end_us > start)
+    end = F.unix_micros(F.least("effective_to_ts", "__session_end"))
+    packet_hash = F.get_json_object("source_document_hashes_json", "$.margin_states")
+    # The opening can be unavailable while a later receipt admits trading.
+    # Validate that part of the day too, allowing gaps but never overlaps.
+    span_checks = F.transform(
+        timeline,
+        lambda s, idx: (
+            (s.start_us >= start)
+            & (s.end_us <= end)
+            & (s.start_us < s.end_us)
+            & ((idx == 0) | (F.get(timeline, idx - 1).end_us <= s.start_us))
+            & (s.amount > 0)
+            & (s.amount < float("inf"))
+            & s.quality.isin("official_initial_margin", "scenario_no_k")
+            & s.source_hash.rlike(r"^[0-9a-f]{64}\z")
         ),
-        F.sum(F.when(F.col("margin_calibration_factor") <= F.lit(0.0), 1).otherwise(0)).alias(
-            "nonpositive_margin_calibration_rows"
-        ),
-    ).collect()[0]
-    duplicate_pairs = int(
-        economics.where(F.col("__margin_calibration_pair_rows") > F.lit(1))
-        .select(
-            "assetcode",
-            "margin_calibration_rank",
-            "margin_calibration_as_of_date",
-        )
-        .distinct()
-        .count()
     )
-    report = {
-        key: _json_safe_value(value) if key == "margin_calibration_as_of_date" else int(value or 0)
-        for key, value in counts.asDict().items()
-    }
-    report["duplicate_margin_calibration_pairs"] = duplicate_pairs
-    offenders = {
-        key: int(report[key])
-        for key in (
-            "duplicate_margin_calibration_pairs",
-            "nonpositive_margin_calibration_rows",
-            "nonzero_margin_buffer_rows",
+    valid = (
+        F.col("margin_calibration_as_of_date").isNull()
+        & F.col("margin_calibration_rank").isNull()
+        & F.col("margin_calibration_factor").isNull()
+        & F.col("margin_calibration_source").isNull()
+        & (F.col("margin_buffer_pct") == 0)
+        & F.col("margin_required_no_buffer").eqNullSafe(amount)
+        & timeline.isNotNull()
+        & ((F.size(timeline) == 0) | packet_hash.rlike(r"^[0-9a-f]{64}\z"))
+        & F.forall(span_checks, lambda ok: ok)
+        & (
+            (
+                (quality == "unavailable")
+                & amount.isNull()
+                & official.isNull()
+                & ((F.size(timeline) == 0) | (first.start_us > start))
+            )
+            | (
+                opening
+                & (quality == first.quality)
+                & (first.amount == amount)
+                & (amount > 0)
+                & (amount < float("inf"))
+                & (
+                    ((quality == "official_initial_margin") & (official == amount))
+                    | ((quality == "scenario_no_k") & official.isNull())
+                )
+            )
         )
-        if int(report[key]) > 0
-    }
-    if offenders:
+    )
+    counts = (
+        economics.agg(
+            F.count(F.when(quality == "official_initial_margin", 1)).alias("official_margin_rows"),
+            F.count(F.when(quality == "scenario_no_k", 1)).alias("scenario_margin_rows"),
+            F.count(F.when(F.size(timeline) > 0, 1)).alias("margin_timeline_rows"),
+            F.count(F.when(quality == "unavailable", 1)).alias("unavailable_economics_rows"),
+            F.count(F.when(~F.coalesce(valid, F.lit(False)), 1)).alias("invalid_margin_rows"),
+        )
+        .first()
+        .asDict()
+    )
+    if counts["invalid_margin_rows"]:
         raise RuntimeError(
-            "MOEX margin calibration quality failure: "
-            + ", ".join(f"{key}={value}" for key, value in offenders.items())
+            f"MOEX margin evidence failure: {counts['invalid_margin_rows']} invalid rows"
         )
-    return report
+    return counts
 
 
 def run_moex_contract_economics_spark_job(
@@ -2034,6 +2031,8 @@ def run_moex_contract_economics_spark_job(
     raw_asset_risk_parameters_path: Path | None = None,
     output_dir: Path,
     canonical_session_calendar_path: Path | None = None,
+    margin_states_path: Path | None = None,
+    margin_states_sha256: str | None = None,
     allow_calibrated_latest_margin: bool = False,
     margin_calibration_as_of_date: date | None = None,
     additional_contract_parameter_regimes: tuple[MoexContractParameterRegime, ...] = (),
@@ -2045,18 +2044,11 @@ def run_moex_contract_economics_spark_job(
     previous_economics_reference: Mapping[str, object] | None = None,
     canonical_bars_path: Path | None = None,
 ) -> dict[str, object]:
-    if type(allow_calibrated_latest_margin) is not bool:
-        raise TypeError("allow_calibrated_latest_margin must be bool")
-    if (
-        margin_calibration_as_of_date is not None
-        and type(margin_calibration_as_of_date) is not date
-    ):
-        raise TypeError("margin_calibration_as_of_date must be date, excluding datetime")
-    if allow_calibrated_latest_margin != (margin_calibration_as_of_date is not None):
-        raise ValueError(
-            "allow_calibrated_latest_margin and margin_calibration_as_of_date "
-            "must be supplied together"
-        )
+    from trading_advisor_3000.product_plane.common.margin_policy import load_margin_packets
+
+    if allow_calibrated_latest_margin is not False or margin_calibration_as_of_date is not None:
+        raise ValueError("MOEX margin calibration removed; use pinned margin states")
+    margin_packets = load_margin_packets(margin_states_path, margin_states_sha256)
     verified_parameter_evidence = validate_contract_parameter_evidence(
         additional_contract_parameter_regimes, contract_parameter_evidence
     )
@@ -2109,22 +2101,18 @@ def run_moex_contract_economics_spark_job(
             fx_rates,
             risk_parameters,
             canonical_session_calendar_path=canonical_session_calendar_path,
-            margin_calibration_as_of_date=margin_calibration_as_of_date,
+            margin_packets=margin_packets,
             additional_contract_parameter_regimes=additional_contract_parameter_regimes,
         ).cache()
         contract_parameter_regime_mismatch_rows = (
             _fail_closed_on_contract_parameter_regime_mismatches(economics)
         )
-        missing_counts, historical_missing_counts = _fail_closed_on_missing_inputs(
-            economics,
-            allow_calibrated_latest_margin=allow_calibrated_latest_margin,
-            margin_calibration_as_of_date=margin_calibration_as_of_date,
-        )
+        missing_counts, historical_missing_counts = _fail_closed_on_missing_inputs(economics)
         step_price_rule_profiles = _fail_closed_on_step_price_rule_validation(
             economics, additional_regimes=additional_contract_parameter_regimes
         )
         interval_counts = _fail_closed_on_invalid_intervals(economics)
-        margin_calibration_report = _margin_calibration_report(economics)
+        margin_report = _margin_report(economics)
 
         output_dir.mkdir(parents=True, exist_ok=True)
         output_paths = {
@@ -2178,11 +2166,7 @@ def run_moex_contract_economics_spark_job(
         defaulted_radius_rows = int(
             economics.where(F.col("radius_source") == "policy_default").count()
         )
-        official_rows = int(margin_calibration_report["official_margin_rows"])
-        formula_rows = int(margin_calibration_report["calibrated_margin_rows"])
-        unavailable_economics_rows = int(
-            economics.where(F.col("model_quality") == F.lit("unavailable")).count()
-        )
+        unavailable_economics_rows = int(margin_report["unavailable_economics_rows"])
         step_price_unavailable_rows = int(economics.where(F.col("step_price_rub").isNull()).count())
         affected_rows = [
             {key: _json_safe_value(value) for key, value in row.asDict().items()}
@@ -2195,31 +2179,29 @@ def run_moex_contract_economics_spark_job(
             "status": "PASS",
             "mode": "moex_contract_economics_spark_job",
             "run_id": run_id,
-            "allow_calibrated_latest_margin": allow_calibrated_latest_margin,
+            "margin_states_sha256": margin_states_sha256,
             "additional_contract_parameter_regimes": [
                 asdict(rule) for rule in additional_contract_parameter_regimes
             ],
             "contract_parameter_evidence": verified_parameter_evidence,
-            "requested_margin_calibration_as_of_date": (
-                margin_calibration_as_of_date.isoformat()
-                if margin_calibration_as_of_date is not None
-                else None
-            ),
             "row_counts": row_counts,
             "obsolete_model_rows_replaced": obsolete_model_rows_replaced,
             "missing_economics_rows": unavailable_economics_rows,
             "missing_required_input_counts": missing_counts,
             "historical_missing_input_counts": historical_missing_counts,
-            "unavailable_economics_rows": unavailable_economics_rows,
             "step_price_unavailable_rows": step_price_unavailable_rows,
             "step_price_rule_profiles": step_price_rule_profiles,
             "contract_parameter_regime_mismatch_rows": (contract_parameter_regime_mismatch_rows),
             "step_price_rule_validation_p95_limit": (MOEX_STEP_PRICE_RULE_VALIDATION_P95_LIMIT),
             **interval_counts,
             "defaulted_radius_rows": defaulted_radius_rows,
-            "official_margin_dominates_rows": official_rows,
-            "formula_margin_dominates_rows": formula_rows,
-            **margin_calibration_report,
+            "official_margin_dominates_rows": margin_report["official_margin_rows"],
+            "formula_margin_dominates_rows": margin_report["scenario_margin_rows"],
+            # Historical report readers expect these zero-valued counters.
+            "nonzero_margin_buffer_rows": 0,
+            "calibrated_margin_rows": 0,
+            "margin_calibration_as_of_date": None,
+            **margin_report,
             "affected_downstream_partitions": affected_rows,
             "downstream_scope": downstream_scope,
             "output_delta_versions": output_versions,

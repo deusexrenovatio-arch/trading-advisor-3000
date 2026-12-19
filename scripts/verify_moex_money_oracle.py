@@ -124,7 +124,7 @@ def check_adapter(adapter, raw, fx, quote):
         execution_fx_rate_to_rub=fx,
         execution_tick_value_currency=quote,
         execution_margin_required_estimate=float(raw["INITIALMARGIN"]),
-        economics_model_version="moex_contract_economics_v7",
+        economics_model_version="moex_contract_economics_v8",
         economics_effective_from_ts="2026-12-15T03:50:00Z",
         active_contract_id=raw["SECID"],
         roll_epoch=1,
