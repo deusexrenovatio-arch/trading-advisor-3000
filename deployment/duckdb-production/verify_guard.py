@@ -19,6 +19,8 @@ from guard_proof import MODE, PHASES, REVALIDATION, guard_proof, token
         "checks",
         "consumer",
         "seal",
+        "output",
+        "binding",
     ],
 )
 def test_guard(tmp_path, fault):
@@ -121,6 +123,24 @@ def test_guard(tmp_path, fault):
         put(
             tmp_path / "proofs" / "archive" / "guard.json",
             dict(
+                publication=[
+                    dict(event="reader_parent", session=sha, sha256=sha),
+                    dict(event="native_parent", session=sha, binding=old["binding_sha256"]),
+                    dict(event="handoff", session=sha),
+                    dict(event="writer_parent", session=sha, sha256=sha),
+                    dict(event="writer_output", session=sha, sha256=m["db_sha256"]),
+                    dict(
+                        event="reader_output",
+                        session=sha,
+                        sha256=sha if fault == "output" else m["db_sha256"],
+                    ),
+                    dict(
+                        event="native_output",
+                        session=sha,
+                        routes=sorted(rows),
+                        binding=sha if fault == "binding" else selected["binding_sha256"],
+                    ),
+                ],
                 policy=MODE,
                 accepted=fault != "reject",
                 expected=expected,

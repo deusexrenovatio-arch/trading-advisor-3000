@@ -28,7 +28,7 @@ REVALIDATION = [
 STOP = "unconfirmed guarded night, operator reconciliation required"
 
 
-def _approval(work, expected):
+def _approval(work, expected, old_binding, new_binding, output, tables):
     folder = work / "proofs"
     require(folder.is_dir() and not folder.is_symlink(), STOP)
     proofs = []
@@ -40,6 +40,26 @@ def _approval(work, expected):
     require(len(proofs) == 1, STOP)
     p = proofs[0]
     h, size, sha = p["host"], expected["size"], expected["sha256"]
+    events = p["publication"]
+    require(
+        [e["event"] for e in events]
+        == [
+            "reader_parent",
+            "native_parent",
+            "handoff",
+            "writer_parent",
+            "writer_output",
+            "reader_output",
+            "native_output",
+        ]
+        and all(e["session"] == h["session"] for e in events)
+        and events[0]["sha256"] == events[3]["sha256"] == sha
+        and events[1]["binding"] == old_binding
+        and events[4]["sha256"] == events[5]["sha256"] == output
+        and events[6]["binding"] == new_binding
+        and events[6]["routes"] == sorted(tables),
+        STOP,
+    )
     n, guest, calls = len(PHASES), h["guest_checks"], h["checks"]
     handoff = dict(
         stage="commit_duckdb_publication.before_write",
@@ -149,6 +169,10 @@ def guard_proof(root: Path, work: Path, selection, head: str, m: dict, document:
                 attempt=attempt,
                 day=day,
             ),
+            old["binding_sha256"],
+            binding,
+            m["db_sha256"],
+            document["tables"],
         )
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(STOP) from exc
