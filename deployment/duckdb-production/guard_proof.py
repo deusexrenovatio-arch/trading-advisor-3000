@@ -22,6 +22,9 @@ PHASES = [
     JOB + "scheduled-research",
     JOB + "read",
 ]
+REVALIDATION = [
+    "revalidate.py-" + phase for phase in ("admission", "data", "cf", "research", "patch")
+] + [PHASES[-1]]
 STOP = "unconfirmed guarded night, operator reconciliation required"
 
 
@@ -65,7 +68,7 @@ def _approval(work, expected):
         and h["full_bytes"] == size * (n + 1)
         and h["guest_full_bytes"] == size * n
         and len({c["nonce"] for c in guest}) == n
-        and [c["stage"] for c in calls] == ["admission", *PHASES]
+        and [c["stage"] for c in calls] in (["admission", *PHASES], ["admission", *REVALIDATION])
         and all(c["bytes"] == size and c["sha256"] == sha for c in calls + guest)
         and all(
             c["session"] == h["session"]

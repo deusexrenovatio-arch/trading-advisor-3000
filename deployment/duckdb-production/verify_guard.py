@@ -3,11 +3,23 @@ from dataclasses import make_dataclass
 from uuid import uuid4
 
 import pytest
-from guard_proof import MODE, PHASES, guard_proof, token
+from guard_proof import MODE, PHASES, REVALIDATION, guard_proof, token
 
 
 @pytest.mark.parametrize(
-    "fault", ["ok", "missing", "reject", "attempt", "revision", "checks", "consumer", "seal"]
+    "fault",
+    [
+        "ok",
+        "revalidation",
+        "mixed",
+        "missing",
+        "reject",
+        "attempt",
+        "revision",
+        "checks",
+        "consumer",
+        "seal",
+    ],
 )
 def test_guard(tmp_path, fault):
     def put(path, obj):
@@ -66,7 +78,10 @@ def test_guard(tmp_path, fault):
         catalogs=dict(market_current=dict(sha256="d" * 64)),
     )
     expected = dict(head=prior, revision=13, sha256=sha, size=1, attempt=attempt, day=day)
-    calls = [dict(stage=s, bytes=1, sha256=sha) for s in ["admission", *PHASES]]
+    order = PHASES if fault not in {"revalidation", "mixed"} else REVALIDATION
+    if fault == "mixed":
+        order = PHASES[:1] + REVALIDATION[1:]
+    calls = [dict(stage=s, bytes=1, sha256=sha) for s in ["admission", *order]]
     guest = [
         dict(c, nonce=i, session=sha, number=i, mode=MODE, eof=True, buffer_bytes=2**21)
         for i, c in enumerate(calls[1:], 1)
@@ -121,7 +136,7 @@ def test_guard(tmp_path, fault):
         m,
         doc,
     )
-    if fault == "ok":
+    if fault in {"ok", "revalidation"}:
         guard_proof(*args)
     else:
         with pytest.raises(ValueError, match="operator reconciliation"):
