@@ -105,6 +105,9 @@ def run_continuous_front_refresh_job(
         refresh_admission=refresh_admission,
         refresh_windows=(refresh_admission or {}).get("effective_windows"),
         canonical_bars_path=canonical_output_dir / "canonical_bars.delta",
+        canonical_bar_provenance_path=canonical_output_dir / "canonical_bar_provenance.delta"
+        if canonical_contract_economics_path is not None
+        else None,
         canonical_session_calendar_path=canonical_output_dir / "canonical_session_calendar.delta",
         canonical_roll_map_path=canonical_output_dir / "canonical_roll_map.delta",
         output_dir=output_dir,

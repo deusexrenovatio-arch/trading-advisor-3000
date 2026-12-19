@@ -40,6 +40,13 @@ BAR_METADATA_COLUMNS = (
     "execution_high",
     "execution_low",
     "execution_close",
+    "volume",
+    "bar_usage_flags",
+    "execution_roll_exit",
+    "execution_min_step",
+    "execution_fx_rate_to_rub",
+    "execution_last_settle_price",
+    "economics_effective_to_ts",
     "execution_step_price_rub",
     "execution_lot_volume",
     "execution_tick_value_currency",
@@ -340,6 +347,8 @@ def _build_execution_frame(signal_frame: pd.DataFrame, *, series_mode: str) -> p
     ):
         if source in execution.columns:
             execution[target] = pd.to_numeric(execution[source], errors="coerce")
+        elif target in execution.columns:
+            execution[target] = float("nan")
     return execution
 
 
@@ -366,7 +375,7 @@ def load_backtest_frames(
         "derived:" + ",".join(sorted(request.derived_columns)),
     )
     cache_key = ResearchCacheKey(
-        scope="stage5-backtest",
+        scope="stage5-backtest-explicit-economics-v2",
         version_keys=filter_tokens,
         timeframe=request.timeframe or "all",
     )
@@ -499,6 +508,12 @@ def load_backtest_frames(
                 )
         merged.index = pd.to_datetime(merged["ts"], utc=True)
         execution_frame = _build_execution_frame(merged, series_mode=series_mode)
+        # A future interval endpoint is evidence for validating the next
+        # settlement. It must never become a feature of an earlier signal.
+        execution_only = ["economics_effective_to_ts", "execution_roll_exit"]
+        if request.price_columns and "volume" not in request.price_columns:
+            execution_only.append("volume")
+        merged = merged.drop(columns=execution_only, errors="ignore")
         slices.append(
             ResearchSeriesFrame(
                 contract_id=str(contract_id),

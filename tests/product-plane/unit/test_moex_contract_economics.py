@@ -7,6 +7,7 @@ from trading_advisor_3000.product_plane.data_plane.moex.economics import (
     MOEX_HISTORICAL_CONTRACT_PARAMETER_REGIMES,
     MOEX_MARGIN_BUFFER_POLICY_VERSION,
     MOEX_USD_LINKED_ASSETS,
+    MoexContractParameterRegime,
     compute_contract_economics,
     margin_buffer_pct,
     moex_economics_store_contract,
@@ -100,12 +101,14 @@ def test_br_step_price_and_margin_formula_use_moex_stepprice() -> None:
         contract_id="BRN6",
         instrument_id="FUT_BR",
         economics_session_date="2026-06-12",
+        effective_from_ts="2026-06-12T19:00:00Z",
         min_step=0.01,
         lot_volume=10,
         fx_rate_to_rub=71.9077,
         last_settle_price=93.99,
         mr1=0.12,
         official_initial_margin=17_721.61,
+        official_margin_available_ts="2026-06-12T18:45:00Z",
         radius_pct=None,
         maturity_rank=1,
         days_to_expiry=30,
@@ -130,12 +133,14 @@ def test_official_initial_margin_is_canonical_without_buffer() -> None:
         contract_id="BRN6",
         instrument_id="FUT_BR",
         economics_session_date="2026-06-12",
+        effective_from_ts="2026-06-12T19:00:00Z",
         min_step=0.01,
         lot_volume=10,
         fx_rate_to_rub=71.9077,
         last_settle_price=93.99,
         mr1=0.12,
         official_initial_margin=1_000.0,
+        official_margin_available_ts="2026-06-12T18:45:00Z",
         radius_pct=25.0,
         maturity_rank=1,
         days_to_expiry=30,
@@ -151,11 +156,44 @@ def test_official_initial_margin_is_canonical_without_buffer() -> None:
     assert economics["model_quality"] == "official_initial_margin"
 
 
+@pytest.mark.parametrize(
+    "start,publication,expected",
+    [
+        ("2026-07-09T19:00:00Z", "2026-07-09T22:00:00+03:00", 1000.0),
+        ("2026-07-09T19:00:00Z", "2026-07-09T22:00:01+03:00", None),
+        ("2026-07-09T19:00:00Z", None, None),
+        (None, "2026-07-09T21:59:59+03:00", None),
+    ],
+)
+def test_official_margin_requires_an_observable_decision_cutoff(start, publication, expected):
+    result = compute_contract_economics(
+        contract_id="BRN6",
+        instrument_id="FUT_BR",
+        economics_session_date="2026-07-09",
+        effective_from_ts=start,
+        min_step=0.01,
+        lot_volume=10,
+        fx_rate_to_rub=80,
+        last_settle_price=100,
+        mr1=0.12,
+        radius_pct=15,
+        maturity_rank=1,
+        days_to_expiry=7,
+        official_initial_margin=1000,
+        official_margin_available_ts=publication,
+        official_step_price=8,
+        quote_currency="USD",
+    )
+    assert result["margin_required_estimate"] == expected
+    assert result["model_quality"] == ("official_initial_margin" if expected else "unavailable")
+
+
 def test_historical_margin_uses_asset_rank_calibration_without_buffer() -> None:
     economics = compute_contract_economics(
         contract_id="BRN4",
         instrument_id="FUT_BR",
         economics_session_date="2024-06-14",
+        effective_from_ts="2024-06-14T19:00:00Z",
         min_step=0.01,
         lot_volume=10.0,
         fx_rate_to_rub=89.0658,
@@ -169,14 +207,17 @@ def test_historical_margin_uses_asset_rank_calibration_without_buffer() -> None:
         assetcode="BR",
         official_step_price=8.90658,
         margin_calibration_factor=1.2,
-        margin_calibration_as_of_date="2026-07-09",
+        margin_calibration_as_of_date="2024-06-14",
+        margin_calibration_available_ts="2024-06-14T18:59:59Z",
+        margin_calibration_assetcode="BR",
+        margin_calibration_clearing_type="mc",
         margin_calibration_rank=2,
         margin_calibration_source="latest_official_nearest_rank",
     )
 
-    expected = economics["margin_radius_adjusted"] * 1.2
+    expected = 82.84 * 8.90658 / 0.01 * 0.12 * 1.15 * 1.2
     assert economics["margin_calibration_factor"] == pytest.approx(1.2)
-    assert economics["margin_calibration_as_of_date"] == "2026-07-09"
+    assert economics["margin_calibration_as_of_date"] == "2024-06-14"
     assert economics["margin_calibration_rank"] == 2
     assert economics["margin_calibration_source"] == "latest_official_nearest_rank"
     assert economics["margin_required_no_buffer"] == pytest.approx(expected)
@@ -185,17 +226,103 @@ def test_historical_margin_uses_asset_rank_calibration_without_buffer() -> None:
     assert economics["model_quality"] == "calibrated_nearest_rank"
 
 
+@pytest.mark.parametrize(
+    "calibration_date,available",
+    [
+        ("2026-08-14", "2026-08-14T17:00:00Z"),
+        ("2026-03-16", "2026-03-17T03:45:01Z"),
+        ("2026-03-16", None),
+        ("2026-03-13", "2026-03-13T17:00:00Z"),
+        (None, "2026-03-16T18:00:00Z"),
+    ],
+)
+def test_margin_rejects_future_stale_and_unproven_pairs(calibration_date, available):
+    result = compute_contract_economics(
+        contract_id="BRJ6",
+        instrument_id="FUT_BR",
+        economics_session_date="2026-03-16",
+        effective_from_ts="2026-03-17T03:45:00Z",
+        min_step=0.01,
+        lot_volume=10,
+        fx_rate_to_rub=80,
+        last_settle_price=100,
+        mr1=0.12,
+        radius_pct=15,
+        maturity_rank=1,
+        days_to_expiry=14,
+        official_initial_margin=None,
+        official_step_price=8,
+        quote_currency="USD",
+        margin_calibration_factor=1.0352894795221979,
+        margin_calibration_as_of_date=calibration_date,
+        margin_calibration_rank=1,
+        margin_calibration_source="latest_official_asset_rank",
+        margin_calibration_available_ts=available,
+        margin_calibration_assetcode="BR",
+        margin_calibration_clearing_type="mc",
+    )
+    assert result["margin_required_estimate"] is None
+    assert result["model_quality"] == "unavailable"
+    assert result["margin_calibration_factor"] is None
+    assert result["margin_calibration_as_of_date"] is None
+
+
+def test_naz6_dated_quote_tick_survives_official_stepprice_rounding():
+    regime = MoexContractParameterRegime(
+        "NASD-frozen-december",
+        "NASD",
+        "2026-12-09",
+        "2026-12-15",
+        1.0,
+        41.0,
+        "USD",
+        0.01,
+        "fixture-observed-specification",
+    )
+    inputs = dict(
+        contract_id="NAZ6",
+        instrument_id="FUT_NASD",
+        economics_session_date="2026-12-15",
+        min_step=1.0,
+        lot_volume=41.0,
+        fx_rate_to_rub=83.4818,
+        last_settle_price=1000,
+        mr1=0.1,
+        official_initial_margin=None,
+        radius_pct=15,
+        maturity_rank=1,
+        days_to_expiry=2,
+        quote_currency="USD",
+        official_step_price=0.83482,
+        contract_parameter_regime=regime,
+    )
+    row = compute_contract_economics(**inputs)
+    assert row["step_price_rub"] == 0.83482
+    assert row["tick_value_currency"] == 0.01
+    with pytest.raises(ValueError, match="STEPPRICE"):
+        compute_contract_economics(**{**inputs, "fx_rate_to_rub": 84.5449})
+    for invalid in (
+        {"economics_session_date": "2026-12-16"},
+        {"lot_volume": 1.0},
+        {"min_step": 0.1},
+    ):
+        with pytest.raises(ValueError, match="inapplicable"):
+            compute_contract_economics(**{**inputs, **invalid})
+
+
 def test_si_step_price_does_not_multiply_lot_volume_or_fx() -> None:
     economics = compute_contract_economics(
         contract_id="SiU6",
         instrument_id="FUT_SI",
         economics_session_date="2026-07-09",
+        effective_from_ts="2026-07-09T19:00:00Z",
         min_step=1.0,
         lot_volume=1_000.0,
         fx_rate_to_rub=76.4026,
         last_settle_price=77_426.0,
         mr1=0.15,
         official_initial_margin=12_316.83,
+        official_margin_available_ts="2026-07-09T18:45:00Z",
         official_step_price=1.0,
         radius_pct=15.0,
         maturity_rank=1,
@@ -216,6 +343,7 @@ def test_pure_rub_contract_does_not_apply_currency_radius() -> None:
         contract_id="SBER-9.26",
         instrument_id="FUT_SBER",
         economics_session_date="2026-07-09",
+        effective_from_ts="2026-07-09T19:00:00Z",
         min_step=1.0,
         lot_volume=1.0,
         fx_rate_to_rub=1.0,
@@ -230,6 +358,9 @@ def test_pure_rub_contract_does_not_apply_currency_radius() -> None:
         assetcode="SBER",
         margin_calibration_factor=1.0,
         margin_calibration_as_of_date="2026-07-09",
+        margin_calibration_available_ts="2026-07-09T18:59:59Z",
+        margin_calibration_assetcode="SBER",
+        margin_calibration_clearing_type="mc",
         margin_calibration_rank=1,
         margin_calibration_source="latest_official_asset_rank",
     )

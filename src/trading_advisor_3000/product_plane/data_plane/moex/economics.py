@@ -4,15 +4,17 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from numbers import Real
 from typing import Any
 
+from trading_advisor_3000.product_plane.common.economics_contract import (
+    MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+)
 from trading_advisor_3000.product_plane.data_plane.schemas.delta import (
     historical_data_delta_schema_manifest,
 )
 
-MOEX_CONTRACT_ECONOMICS_MODEL_VERSION = "moex_contract_economics_v6"
 MOEX_MARGIN_BUFFER_POLICY_VERSION = "moex_margin_buffer_policy_none_v2"
 MOEX_DEFAULT_RADIUS_PCT = 15.0
 
@@ -417,6 +419,11 @@ def compute_contract_economics(
     assetcode: str | None = None,
     moex_secid: str | None = None,
     official_step_price: object | None = None,
+    contract_parameter_regime: MoexContractParameterRegime | None = None,
+    official_margin_available_ts: str | None = None,
+    margin_calibration_available_ts: str | None = None,
+    margin_calibration_assetcode: str | None = None,
+    margin_calibration_clearing_type: str | None = None,
     margin_calibration_factor: object | None = None,
     margin_calibration_as_of_date: str | date | None = None,
     margin_calibration_rank: int | None = None,
@@ -441,7 +448,6 @@ def compute_contract_economics(
     settle_value = _as_positive_float(last_settle_price, field_name="LASTSETTLEPRICE")
     mr1_value = _as_positive_float(mr1, field_name="MR1")
     official_margin = _as_float(official_initial_margin, field_name="INITIALMARGIN", required=False)
-    official_margin = 0.0 if official_margin is None else max(0.0, official_margin)
     official_step = _as_positive_float(official_step_price, field_name="STEPPRICE")
     resolved_assetcode = _normalized_assetcode(resolved_instrument_id, assetcode)
     resolved_quote_currency = (quote_currency or "RUB").strip().upper() or "RUB"
@@ -467,6 +473,26 @@ def compute_contract_economics(
         if (quote_currency or "RUB").strip().upper() == "RUB"
         else step_price_rub / fx_rate_value
     )
+    if contract_parameter_regime is not None:
+        (rule,) = validate_contract_parameter_regimes((contract_parameter_regime,), registered=())
+        day = date.fromisoformat(str(economics_session_date))
+        if not (
+            date.fromisoformat(rule.effective_from) <= day <= date.fromisoformat(rule.effective_to)
+            and rule.assetcode == resolved_assetcode
+            and rule.quote_currency == resolved_quote_currency
+            and rule.min_step == min_step_value
+            and rule.lot_volume == lot_volume_value
+        ):
+            raise ValueError("inapplicable contract parameter regime")
+        # d16.5 ruble ticks cannot in general be inverted to recover a
+        # quote tick. Verify the supplied clearing price in the forward direction.
+        rate = Decimal(1) if resolved_quote_currency == "RUB" else Decimal(str(fx_rate_value))
+        expected_step = (Decimal(str(rule.tick_value_quote)) * rate).quantize(
+            Decimal("0.00001"), rounding=ROUND_HALF_UP
+        )
+        if Decimal(str(step_price_rub)) != expected_step:
+            raise ValueError("STEPPRICE disagrees with the dated quote tick and clearing FX")
+        tick_value_currency = rule.tick_value_quote
     margin_formula_base = settle_value * (step_price_rub / min_step_value) * mr1_value
     margin_radius_adjusted = margin_formula_base * (1.0 + radius_value / 100.0)
     calibration_factor = _as_float(
@@ -476,36 +502,6 @@ def compute_contract_economics(
     )
     if calibration_factor is not None and calibration_factor <= 0:
         raise ValueError("margin_calibration_factor must be > 0 for MOEX contract economics")
-    calibrated_margin = (
-        margin_radius_adjusted * calibration_factor if calibration_factor is not None else None
-    )
-    resolved_calibration_source = (
-        margin_calibration_source.strip()
-        if margin_calibration_source and margin_calibration_source.strip()
-        else "latest_official_asset_rank"
-        if calibration_factor is not None
-        else None
-    )
-    if official_margin > 0:
-        margin_required_no_buffer = official_margin
-        model_quality = "official_initial_margin"
-    elif calibrated_margin is not None:
-        margin_required_no_buffer = calibrated_margin
-        model_quality = (
-            "calibrated_nearest_rank"
-            if resolved_calibration_source == "latest_official_nearest_rank"
-            else "calibrated_asset_rank"
-        )
-    else:
-        margin_required_no_buffer = None
-        model_quality = "unavailable"
-    buffer_pct = margin_buffer_pct(
-        instrument_id=resolved_instrument_id,
-        quote_currency=quote_currency,
-        maturity_rank=maturity_rank,
-        days_to_expiry=days_to_expiry,
-        assetcode=assetcode,
-    )
     session_date_text = (
         economics_session_date.isoformat()
         if isinstance(economics_session_date, date)
@@ -528,8 +524,94 @@ def compute_contract_economics(
         if margin_calibration_as_of_date
         else None
     )
-    effective_from = effective_from_ts or f"{session_date_text}T19:00:00Z"
+    effective_from = effective_from_ts
+
+    def instant(stamp: str) -> datetime:
+        dt = datetime.fromisoformat(stamp)
+        if dt.tzinfo is None:
+            raise ValueError("MOEX margin publication and effective times require UTC offsets")
+        return dt.astimezone(UTC)
+
+    cutoff = instant(effective_from) if effective_from else None
+    session = date.fromisoformat(session_date_text)
+    active = date.fromisoformat(effective_session_text)
+    valid = (
+        cutoff is not None
+        and (not effective_to_ts or cutoff < instant(effective_to_ts))
+        and session <= active
+        and (
+            active <= date.fromisoformat(expiration_date_text)
+            if expiration_date_text
+            else days_to_expiry is not None and (active - session).days <= days_to_expiry
+        )
+        and bool(clearing_type.strip())
+    )
+    if not (
+        valid
+        and official_margin is not None
+        and official_margin > 0
+        and official_margin_available_ts
+        and instant(official_margin_available_ts) <= cutoff
+    ):
+        official_margin = None
+    # The helper accepts a preselected donor only. Spark owns matching the
+    # complete dated regime and proving that no better eligible rank exists.
+    expected_source = (
+        "latest_official_asset_rank"
+        if maturity_rank == margin_calibration_rank
+        else "latest_official_nearest_rank"
+    )
+    if not (
+        valid
+        and official_margin is None
+        and calibration_factor is not None
+        and calibration_as_of_text == session_date_text
+        and margin_calibration_available_ts
+        and instant(margin_calibration_available_ts) <= cutoff
+        and (margin_calibration_assetcode or "").strip().upper() == resolved_assetcode
+        and (margin_calibration_clearing_type or "").strip().lower()
+        == clearing_type.strip().lower()
+        and maturity_rank is not None
+        and maturity_rank > 0
+        and margin_calibration_rank is not None
+        and margin_calibration_rank > 0
+        and margin_calibration_source == expected_source
+        and 0 < margin_radius_adjusted * calibration_factor < math.inf
+    ):
+        calibration_factor = None
+        calibration_as_of_text = None
+        margin_calibration_rank = None
+        margin_calibration_source = None
+    if official_margin is not None:
+        margin_required_no_buffer = official_margin
+        model_quality = "official_initial_margin"
+    elif calibration_factor is not None:
+        margin_required_no_buffer = margin_radius_adjusted * calibration_factor
+        model_quality = (
+            "calibrated_nearest_rank"
+            if margin_calibration_source == "latest_official_nearest_rank"
+            else "calibrated_asset_rank"
+        )
+    else:
+        margin_required_no_buffer = None
+        model_quality = "unavailable"
+    buffer_pct = margin_buffer_pct(
+        instrument_id=resolved_instrument_id,
+        quote_currency=quote_currency,
+        maturity_rank=maturity_rank,
+        days_to_expiry=days_to_expiry,
+        assetcode=assetcode,
+    )
     resolved_source_flags = dict(source_flags or {})
+    if contract_parameter_regime is not None:
+        resolved_source_flags["step_price_rule_id"] = contract_parameter_regime.rule_id
+        resolved_source_flags["step_price_rule_source_document_id"] = (
+            contract_parameter_regime.source_document_id
+        )
+    if official_margin is not None:
+        resolved_source_flags["official_margin_available_ts"] = official_margin_available_ts
+    if calibration_factor is not None:
+        resolved_source_flags["margin_calibration_available_ts"] = margin_calibration_available_ts
     resolved_source_flags.setdefault("radius_source", radius_source)
     resolved_source_flags.setdefault("step_price_source", "moex_stepprice")
     return {
@@ -559,7 +641,7 @@ def compute_contract_economics(
         "margin_calibration_factor": calibration_factor,
         "margin_calibration_as_of_date": calibration_as_of_text,
         "margin_calibration_rank": margin_calibration_rank,
-        "margin_calibration_source": resolved_calibration_source,
+        "margin_calibration_source": margin_calibration_source,
         "margin_required_no_buffer": margin_required_no_buffer,
         "margin_buffer_pct": buffer_pct,
         "margin_required_estimate": margin_required_no_buffer,
