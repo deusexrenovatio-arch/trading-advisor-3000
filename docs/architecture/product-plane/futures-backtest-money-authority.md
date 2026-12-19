@@ -344,3 +344,31 @@ and results. Never promote historical rankings to runtime candidates.
 Preserve isolated outputs and expose the source class for each session.
 Uninstall by withdrawing the historical command. The primary scheduler,
 canonical tables, ordinary backtests and previous reports remain intact.
+
+## Funding new entries after closed losses
+
+Research uses a fixed initial risk budget. The stop, contract and configured
+margin caps produce a proposed whole quantity. At the actual entry, cap it
+again by the smaller of initial capital and realized RUB balance divided
+by that contract's entry margin, rounded down to whole contracts. Balance
+includes the net of every earlier close in that column, including the closing
+leg of a reversal. Preserve v3 cost timing. This model does not pre-reserve
+fees, count floating profits as collateral or infer broker liquidation.
+
+The ledger rejects an unfunded proposal before looking at later bars. Only
+this new-entry rejection may change the proposal. Repeat VectorBT with the
+lower quantity and derive orders, trades, exposure and metrics from the
+accepted simulation alone. At zero capacity reject that entry, preserve
+the closing leg and record the reason. Keep input signals immutable. Each
+correction consumes a distinct entry in execution order. Extra simulations
+are limited to affected proposals and may increase cost for long loss runs.
+
+A later rise in margin or a partial exit deficit remains a hard failure.
+Never shrink the original entry using future collateral needs. Fully funded
+trades keep their economics. A v3 study could select a winner after failing
+other trials on entry margin. Use `futures_trade_ledger.v4` for all new
+runs, studies, rankings and admission. Rebuild dependent results. Historical
+runs also pin the new engine and ledger code in the dataset ID. Retain the
+prior release for rollback.
+Verify with whole-contract boundaries, reversals, adverse future margin,
+the WHEAT loss sequence and independent order and trade reconciliation.

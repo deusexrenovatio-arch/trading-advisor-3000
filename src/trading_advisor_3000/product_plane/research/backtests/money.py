@@ -16,7 +16,7 @@ from trading_advisor_3000.product_plane.common.economics_contract import (
     MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
 )
 
-MONEY_MODEL_VERSION = "futures_trade_ledger.v3"
+MONEY_MODEL_VERSION = "futures_trade_ledger.v4"
 MONEY_SOURCE = "research_bar_views.execution_economics<-canonical_contract_economics"
 MONEY_DATA_CONNECTORS: dict[str, str] = {
     "execution_bar_view": "research_bar_views",
@@ -71,6 +71,25 @@ class MoneyModelError(ValueError):
     def __init__(self, failure_code: str, message: str) -> None:
         super().__init__(f"{failure_code}: {message}")
         self.failure_code = failure_code
+
+
+class EntryMarginExceeded(MoneyModelError):
+    """Only the initiating order can be resubmitted at a smaller quantity."""
+
+    def __init__(self, column: int | None, bar: int, limit: int, margin: float) -> None:
+        super().__init__("MONEY_MARGIN_BREACH", "entry exceeds realized margin capacity")
+        self.column = column
+        self.bar = bar
+        self.limit = limit
+        self.margin = margin
+
+    def rejection(self, column: object, ts: object) -> dict[str, object]:
+        return _rejection_event(
+            column,
+            ts=ts,
+            failure_code="MONEY_SIZE_REJECTED",
+            reason="realized balance cannot fund one contract at entry",
+        )
 
 
 @dataclass(frozen=True)
@@ -353,6 +372,25 @@ def trade_ledger_from_vectorbt_records(
         # that bar on. Test simultaneous closes as a group before an open mark.
         same_close = partial and last_exit == exit_idx and status == "closed"
         current_entry = entry_idx
+        # Size from the entry regime and earlier realized cash only. The later
+        # holding peak can invalidate a trade but must never resize its entry.
+        initial_row = _metadata_at(metadata_frame, entry_idx, index[entry_idx])
+        initial = execution_economics_from_row(
+            initial_row,
+            entry_price=entry_price,
+            commission_per_contract=commission_per_contract,
+            slippage_ticks=slippage_ticks,
+        )
+        if not partial:
+            capacity = max(Decimal(0), min(balance, capital_limit))
+            margin = Decimal(str(initial.initial_margin))
+            if margin * Decimal(str(remaining[entry_idx])) > capacity:
+                raise EntryMarginExceeded(
+                    _index(record, "col") if "col" in record else None,
+                    entry_idx,
+                    int(capacity // margin),
+                    initial.initial_margin,
+                )
         economics, end, movement, peak, held_peak, method = _value_native_leg(
             metadata_frame,
             index,
@@ -363,6 +401,8 @@ def trade_ledger_from_vectorbt_records(
             commission_per_contract,
             slippage_ticks,
             run_row,
+            initial_row=initial_row,
+            initial=initial,
             margin_start=last_exit if partial else entry_idx,
         )
         required = Decimal(str(held_peak)) * int(remaining[entry_idx])
@@ -580,15 +620,10 @@ def _value_native_leg(
     slip: float,
     run_row: Mapping[str, object],
     *,
+    initial_row: Mapping[str, object],
+    initial: ExecutionEconomics,
     margin_start: int,
 ) -> tuple[ExecutionEconomics, ExecutionEconomics, float, float, float, str]:
-    initial_row = _metadata_at(frame, first, index[first])
-    initial = execution_economics_from_row(
-        initial_row,
-        entry_price=entry,
-        commission_per_contract=fee,
-        slippage_ticks=slip,
-    )
     prior, previous = initial_row, initial
     anchor, total, peak = entry, Decimal(0), initial.initial_margin
     held_peak = peak if margin_start == first else 0.0

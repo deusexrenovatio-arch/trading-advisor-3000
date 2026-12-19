@@ -943,7 +943,7 @@ def test_projection_can_select_accepted_optuna_trials_without_strategy_ranking_r
     assert selected[0]["rank_reason_json"]["selection_owner"] == "optuna.study"
 
 
-@pytest.mark.parametrize("old", [None, "futures_trade_ledger.v1"])
+@pytest.mark.parametrize("old", [None, "futures_trade_ledger.v1", "futures_trade_ledger.v3"])
 def test_obsolete_money_cannot_enter_ranking_optimizer_or_evaluation(old) -> None:
     from trading_advisor_3000.product_plane.research.backtests.evaluation import (
         build_strategy_evaluation_profiles,

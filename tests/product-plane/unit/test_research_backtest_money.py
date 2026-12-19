@@ -69,6 +69,8 @@ def test_pre_scenario_economics_and_ledger_are_incompatible() -> None:
         )
     with pytest.raises(ValueError, match="incompatible money_model_version"):
         require_current_money([{"money_model_version": "futures_trade_ledger.v2"}])
+    with pytest.raises(ValueError, match="incompatible money_model_version"):
+        require_current_money([{"money_model_version": "futures_trade_ledger.v3"}])
 
 
 def test_risk_sizing_uses_stop_distance_and_margin_cap() -> None:

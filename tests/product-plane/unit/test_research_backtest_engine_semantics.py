@@ -611,7 +611,7 @@ def test_money_ledger_sizes_before_vectorbt_and_collects_ledger_pnl() -> None:
     assert collected["param_result_rows"][0]["net_pnl"] == pytest.approx(
         sum(float(row["net_pnl"]) for row in collected["trade_rows"])
     )
-    assert collected["param_result_rows"][0]["money_model_version"] == "futures_trade_ledger.v3"
+    assert collected["param_result_rows"][0]["money_model_version"] == "futures_trade_ledger.v4"
 
 
 def test_trend_search_spec_declares_mtf_input_contract_without_mtf_indicator_inputs() -> None:
@@ -897,7 +897,7 @@ def test_optuna_family_search_records_delta_first_optimizer_provenance() -> None
     assert report["optimizer_study_rows"][0]["study_config_json"]["ask_tell_batch_size"] == 2
     assert (
         report["optimizer_study_rows"][0]["study_config_json"]["money_model_version"]
-        == "futures_trade_ledger.v3"
+        == "futures_trade_ledger.v4"
     )
     diagnostics = report["optimizer_study_rows"][0]["study_config_json"][
         "parameter_space_diagnostics"
