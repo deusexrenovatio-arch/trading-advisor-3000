@@ -27,7 +27,7 @@ from trading_advisor_3000.product_plane.research.strategies import (
 from .engine import BacktestEngineConfig, project_family_candidate, strategy_spec_to_search_spec
 from .evaluation import build_strategy_evaluation_profiles
 from .input_requirements import loader_columns_for_search_specs
-from .money import MONEY_MODEL_VERSION
+from .money import current_money_model_version, is_historical_margin_run
 from .ranking import DEFAULT_RANKING_POLICY_ID
 from .results import require_current_money, results_store_contract, write_stage6_artifacts
 
@@ -96,6 +96,8 @@ def project_runtime_candidates(
     cache: ResearchFrameCache | None = None,
     config: BacktestEngineConfig | None = None,
 ) -> dict[str, object]:
+    if is_historical_margin_run():
+        raise ValueError("historical margin results cannot be projected")
     registry = strategy_registry or build_strategy_registry()
     engine_config = config or BacktestEngineConfig()
     if ranking_rows is None:
@@ -343,7 +345,7 @@ def _optimizer_selection_rows(
             selected_rows.append(
                 {
                     "ranking_id": ranking_id,
-                    "money_model_version": MONEY_MODEL_VERSION,
+                    "money_model_version": current_money_model_version(),
                     "ranking_policy_id": policy_id,
                     "campaign_run_id": campaign_run_id
                     or str(representative.get("campaign_run_id", "")),
@@ -385,7 +387,7 @@ def _optimizer_selection_rows(
                     "robust_score": float(
                         components.get("score_total", trial.get("value", 0.0)) or 0.0
                     ),
-                    "qualifies_for_projection": True,
+                    "qualifies_for_projection": not is_historical_margin_run(),
                     "policy_pass": 1,
                     "rank_reason_json": {
                         "parameter_values": params,

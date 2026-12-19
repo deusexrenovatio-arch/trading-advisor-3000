@@ -6,15 +6,16 @@ from pathlib import Path
 
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import write_delta_table_rows
 
-from .money import MONEY_MODEL_VERSION
+from .money import current_money_model_version, require_margin_dataset
 
 
 def require_current_money(rows: Iterable[Mapping[str, object]]) -> None:
+    expected = current_money_model_version()
     for row in rows:
-        if row.get("money_model_version") != MONEY_MODEL_VERSION:
-            raise ValueError(
-                f"missing or incompatible money_model_version, expected {MONEY_MODEL_VERSION}"
-            )
+        if row.get("money_model_version") != expected:
+            raise ValueError(f"missing or incompatible money_model_version, expected {expected}")
+        if "dataset_version" in row:
+            require_margin_dataset(str(row["dataset_version"]))
 
 
 @dataclass(frozen=True)

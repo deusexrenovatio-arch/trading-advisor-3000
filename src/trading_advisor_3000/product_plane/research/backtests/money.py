@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal
 from itertools import accumulate
@@ -20,6 +24,47 @@ MONEY_DATA_CONNECTORS: dict[str, str] = {
 }
 MONEY_EQUITY_MODE = "trade_exit_and_open_mark"
 SIZING_MODE_RISK_PER_TRADE = "risk_per_trade"
+_HISTORY_PREFIX = "historical-go-v1-"
+_history: ContextVar[str | None] = ContextVar("historical_margin_dataset", default=None)
+
+
+@contextmanager
+def historical_margin_run(dataset_version: str) -> Iterator[None]:
+    """Scope offline money and artifact identities to one verified dataset pin."""
+    if not isinstance(dataset_version, str) or not re.fullmatch(
+        _HISTORY_PREFIX + r"[0-9a-f]{64}", dataset_version
+    ):
+        raise ValueError("invalid historical dataset_version")
+    token = _history.set(dataset_version)
+    try:
+        yield
+    finally:
+        _history.reset(token)
+
+
+def is_historical_margin_run() -> bool:
+    return _history.get() is not None
+
+
+def require_margin_dataset(dataset_version: str) -> None:
+    pinned = _history.get()
+    if pinned is not None:
+        if dataset_version != pinned:
+            raise ValueError("dataset_version differs from historical margin pin")
+    elif isinstance(dataset_version, str) and dataset_version.strip().lower().startswith(
+        _HISTORY_PREFIX
+    ):
+        raise ValueError("historical dataset_version requires an offline margin run")
+
+
+def current_money_model_version() -> str:
+    pin = _history.get()
+    return f"{MONEY_MODEL_VERSION}.{pin}" if pin else MONEY_MODEL_VERSION
+
+
+def current_money_source() -> str:
+    pin = _history.get()
+    return f"research_bar_views.execution_economics<-{pin}" if pin else MONEY_SOURCE
 
 
 class MoneyModelError(ValueError):
@@ -40,8 +85,8 @@ class ExecutionEconomics:
     currency: str = "RUB"
     commission_per_contract: float = 0.0
     slippage_ticks: float = 0.0
-    money_model_version: str = MONEY_MODEL_VERSION
-    money_source: str = MONEY_SOURCE
+    money_model_version: str = field(default_factory=current_money_model_version)
+    money_source: str = field(default_factory=current_money_source)
     source_model_version: str = ""
 
 
@@ -117,7 +162,8 @@ def execution_economics_from_row(
     )
     tick_size = _positive(row.get("execution_min_step"), "execution_min_step")
     fx_rate = _positive(row.get("execution_fx_rate_to_rub"), "execution_fx_rate_to_rub")
-    if str(row.get("economics_model_version")) != MOEX_CONTRACT_ECONOMICS_MODEL_VERSION:
+    expected = _history.get() or MOEX_CONTRACT_ECONOMICS_MODEL_VERSION
+    if str(row.get("economics_model_version")) != expected:
         raise MoneyModelError("MONEY_MODEL_MISMATCH", "unsupported economics_model_version")
     notional_value = _positive(entry_price, "entry_price") * (step_price_rub / tick_size)
     return ExecutionEconomics(
@@ -132,7 +178,7 @@ def execution_economics_from_row(
             commission_per_contract, "commission_per_contract", allow_zero=True
         ),
         slippage_ticks=_number(slippage_ticks, "slippage_ticks", allow_zero=True),
-        source_model_version=MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
+        source_model_version=expected,
     )
 
 
@@ -426,8 +472,8 @@ def money_aggregate_metrics(
         "max_drawdown": max_drawdown,
         "max_drawdown_cash": max_drawdown_cash,
         "trade_count": trade_count,
-        "money_model_version": MONEY_MODEL_VERSION,
-        "money_source": MONEY_SOURCE,
+        "money_model_version": current_money_model_version(),
+        "money_source": current_money_source(),
         "sizing_mode": SIZING_MODE_RISK_PER_TRADE,
         "equity_mode": MONEY_EQUITY_MODE,
     }
@@ -619,5 +665,5 @@ def _rejection_event(
         "instrument_id": instrument_id,
         "failure_code": failure_code,
         "failure_reason": reason,
-        "money_source": MONEY_SOURCE,
+        "money_source": current_money_source(),
     }

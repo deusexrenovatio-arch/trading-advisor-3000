@@ -311,3 +311,36 @@ a separate immutable report and retain unmatched facts. Withhold the
 report to roll back. Revisit this decision before automatically writing
 live state or when a time-stamped source changes the evidence contract.
 Verify against real series, masked clocks and the unchanged v8 loader.
+
+## Historical Research on a frozen production generation
+
+This decision adds an opt-in historical simulation boundary. The canonical
+v8 producer, point-in-time admission and live projection retain their
+existing authority. The deployment reader owns an independent read-only
+copy of a verified one-file DuckDB generation and an explicitly approved
+daily historical margin artifact. Its release pins the catalog, dataset,
+artifact receipt, execution code and input lineage. No new writer, service,
+upstream materialization, automatic refresh or storage selection is involved.
+
+Historical Research can use a contract's own ISS margin for its entire
+session even if it was received later. Otherwise use the archived daily
+scenario without a fitted ratio. Before archive coverage starts, allow
+the reviewed initial curve and radius of the same asset, identified
+separately. Keep past specification, settlement, tick and FX inputs
+independent from these margin exceptions. No interpolation of quotes,
+future returns or inferred fills is authorized. Disclose the look-ahead
+in every report. A change to margin can change sizing and PnL.
+
+Require the same session, native contract, valid economic interval, tick
+and settlement. Reuse existing Research signals and the calendar roll
+decision timestamp for the old contract. An unexecutable or ambiguous
+transition fails closed. This mode does not certify publication clocks
+or the point-in-time quality of the existing continuous series.
+
+The historical request binds a dedicated dataset and ledger identity
+to its release and slice. Use a scoped execution context. Scope admission
+precedes cache lookup. In ordinary execution reject historical economics
+and results. Never promote historical rankings to runtime candidates.
+Preserve isolated outputs and expose the source class for each session.
+Uninstall by withdrawing the historical command. The primary scheduler,
+canonical tables, ordinary backtests and previous reports remain intact.
