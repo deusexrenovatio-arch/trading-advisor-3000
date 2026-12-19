@@ -224,3 +224,57 @@ effective date cannot displace a newer known revision. Conflicting states
 at the same effective and publication instant are inadmissible. Historical
 evidence gaps are explicit. A state end is exclusive even if the contract
 economics record remains current.
+
+## Offline RMS journal input and historical approximation
+
+Solution Intent: staged. Change surface: product-plane. Architecture impact:
+contract-change. This adds an optional offline source and a distinct diagnostic
+report. The v8 packet, execution, ledger and result admission contracts above
+are unchanged. MOEX data owns archive decoding and preparation. The existing
+margin compiler and canonical economics still own admission.
+
+Read a caller-pinned manifest of local public Derilab journals. Verify every
+selected archive and page and keep exact source lineage. Never run code from
+a source or unpack ZIP members to the filesystem. Preserve separate clocks for
+the exchange update, capture by the journal, journal publication and local
+observation. Source day and update time alone prove neither publication nor
+effectiveness. Select a single day, underlying and journal revision per RMS
+block. At a cutoff, ignore unseen revisions before choosing the latest
+update of each node. Ties with conflicting values cannot be priced. Do not
+mix issuances to extend an incomplete curve.
+
+For strict execution require independently reviewed applicability intervals
+and local observation receipts bound to the exact visible archive pages.
+Take the intersection of valid intervals and the latest observation across
+all inputs. The reviewer must supply the actual contract, clearing, spot,
+add-ons and risk regime. The dated policy for a pure ruble contract is
+required if a missing radius is inapplicable. Delegate compilation to the
+v8 owner. No extrapolation, past or future calibration, historical download
+with invented clocks, or change to the nightly configuration is authorized.
+
+Separately, allow a report of historical estimates for bounded sessions.
+Use the exchange update cutoff on the reconstructed day, keeping actual
+capture and release times visible. Carry the entire previous curve or an
+observed radius only for explicitly marked sensitivity analysis. Record
+age and source day. Require the exact asset's own MR1 for that source day.
+A same-day Si MR1 can separately stress an unknown USD radius. It cannot
+replace asset MR1. Two pinned, prior published IR profiles can test rate
+sensitivity across all assets. A published launch profile for that same
+asset can test continuation. Use neither as a confidence interval or
+an authoritative curve. Preserve holdouts and exclude future dates before
+selection. Distinguish the partial market-risk
+component from a complete two-direction estimate. No fabricated zero for
+an unknown component. Normal regime, normalization and any assumption about
+unobserved changes are explicit. Never use official margin as a predictor.
+This report is incompatible with both compiler input and executable packets.
+
+Use bounded standard-library decoding for irregular archive records,
+indexed by session and asset. Apply the existing monetary arithmetic to
+contract observations, without scanning intraday bars. Preserve immutable
+inputs and separate outputs. Validate archive hashes, delayed disclosures,
+masked observations and actual packet readback. Removing this offline input
+leaves v8 fail-closed. No database migration or storage switch is required.
+Revisit on evidence of contemporaneous release histories or a change to
+the v8 state contract. See rms_archive, rms_history, rms_bridge and
+rms_estimates under data_plane/moex and the corresponding test_moex_rms
+unit suites.
