@@ -10,7 +10,7 @@ from pathlib import Path
 
 import duckdb
 from finance_build import build, require
-from guard_proof import guard_proof
+from guard_proof import guard_proof, predecessor
 from pricing import (
     APP,
     PREFIX,
@@ -81,7 +81,7 @@ def previous(m, revision):
         require(s.revision == revision - 1 and parent["research"] == key, "broken ancestry")
         folder = STORE / s.binding_sha256
         if os.path.lexists(folder):
-            return verify(parent, folder, _stamp)[0][0]
+            return predecessor(parent, folder, APP, _stamp)
         revision, m = s.revision, approved_generation(s, key)
     raise ValueError("certified predecessor missing")
 

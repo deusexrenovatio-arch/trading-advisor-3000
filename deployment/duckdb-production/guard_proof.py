@@ -1,17 +1,24 @@
 """Fence projection and retry on archived controller approval of the exact native attempt."""
 
+import hashlib
 import re
 from dataclasses import asdict
 from pathlib import Path
 from uuid import UUID
 
-from pricing import read, require, token
+from pricing import digest, encode, read, require, token, verify
 
 BOOT = (
     13,
     "1248ff2ecd20ba3803f7c053b1b6b7c728a07b56b25e80b67f875564b5603ea3",
     "0be412d1677842ccd713d324bfac7f04262a0740765ab4a36df3e10b9c4f6b86",
 )
+BOOT_APP = "01833a20e0ebcb148989ff194dd3b7232cca4a518f90bdebdcf1ab56aedccdf7"
+BOOT_RECEIPT = "d2dce9d7c7f2790a14efaddc42255a4fb5ec3bf583347985212e3e7fd29906ce"
+BOOT_COMMANDS = {
+    "commands/guard_proof.py": "e2ba55930f42e54161252f4beb3a70e57fc6277f5cb145c856017c454c9b4126",
+    "commands/night_money.py": "b0071b9ce08331a1c2863e68ed3b2610b0ea925f39c9e233e0a7fa959eb4fbbe",
+}
 MODE = "dual-sha256-v1"
 JOB = "resident_pair_job.py-"
 PHASES = [
@@ -28,7 +35,41 @@ REVALIDATION = [
 STOP = "unconfirmed guarded night, operator reconciliation required"
 
 
-def _approval(work, expected, old_binding, new_binding, output, tables):
+def predecessor(parent, folder, app, stamp):
+    """Only the incremental writer may consume the original sealed bootstrap child."""
+    if (parent["revision"], parent["research"], parent["binding_sha256"]) == BOOT:
+        manifest = read(app / "manifest.json")
+        require(token(manifest) == parent["app_sha256"], "changed money release")
+        # Reproduce the original app pin. Model, archive and every other file must match.
+        manifest["files"].update(BOOT_COMMANDS)
+        require(
+            token(manifest) == BOOT_APP and digest(folder / "receipt.json") == BOOT_RECEIPT,
+            "incompatible bootstrap valuation",
+        )
+        parent = dict(parent, app_sha256=BOOT_APP)
+    return verify(parent, folder, stamp)[0][0]
+
+
+def _registered(root, head, manifest, tables, backing=None):
+    """Reproduce publication.register, including its trailing LF and archived bytes."""
+    data = dict(snapshot_id=manifest["data"], manifest_sha256=manifest["data"])
+    catalog = dict(path="generations/" + manifest["db"], sha256=manifest["db_sha256"])
+    document = dict(
+        schema="market_read_binding.v1",
+        engine="duckdb",
+        data=data,
+        research_data_parent=data,
+        research=dict(snapshot_id=head, manifest_sha256=head),
+        catalog_owners=dict(data="market_current", research="market_current"),
+        catalogs=dict(backing or {}, market_current=catalog),
+        tables=tables,
+    )
+    pin = hashlib.sha256(encode(document) + b"\n").hexdigest()
+    require(digest(root / "bindings" / (pin + ".json")) == pin, STOP)
+    return pin
+
+
+def _approval(work, expected, prepared_binding, new_binding, output, tables):
     folder = work / "proofs"
     require(folder.is_dir() and not folder.is_symlink(), STOP)
     proofs = []
@@ -54,10 +95,10 @@ def _approval(work, expected, old_binding, new_binding, output, tables):
         ]
         and all(e["session"] == h["session"] for e in events)
         and events[0]["sha256"] == events[3]["sha256"] == sha
-        and events[1]["binding"] == old_binding
+        and events[1]["binding"] == prepared_binding
         and events[4]["sha256"] == events[5]["sha256"] == output
         and events[6]["binding"] == new_binding
-        and events[6]["routes"] == sorted(tables),
+        and events[1]["routes"] == events[6]["routes"] == sorted(tables),
         STOP,
     )
     n, guest, calls = len(PHASES), h["guest_checks"], h["checks"]
@@ -142,6 +183,8 @@ def guard_proof(root: Path, work: Path, selection, head: str, m: dict, document:
         op = origin["operation"]
         attempt = str(UUID(op["intent"]["chain"]["attempt"]))
         chain = dict(attempt=attempt, parent=prior, day=day, input=m["input_id"])
+        routes = document["tables"]
+        alias = "ancestor_" + prior[:14]
         require(
             rev > BOOT[0]
             and old["revision"] == rev - 1
@@ -149,6 +192,13 @@ def guard_proof(root: Path, work: Path, selection, head: str, m: dict, document:
             and token(before) == prior
             and token(origin) == src
             and token(op) == origin["operation_token"]
+            and before["db"] == "market.duckdb"
+            and origin["catalogs"] == {alias: before["db"]}
+            and origin["catalog_sha256"] == {before["db"]: before["db_sha256"]}
+            and origin["db"] == "generation-v2-" + token(op) + ".duckdb"
+            and re.fullmatch("[0-9a-f]{64}", origin["db_sha256"])
+            and _registered(root, prior, before, routes) == old["binding_sha256"]
+            and _registered(root, head, m, routes) == binding
             and m["action"] == dict(kind="night", intent=token(plan))
             and op["intent"]["chain"] == chain
             and all(
@@ -158,6 +208,15 @@ def guard_proof(root: Path, work: Path, selection, head: str, m: dict, document:
             and before["db_sha256"] == file["sha256"]
             and file["bytes"] > 0,
             STOP,
+        )
+        # finish_compact verifies the prepared patch over the old catalog before
+        # sealing the new one. The patch itself has already been retired.
+        prepared = _registered(
+            root,
+            src,
+            origin,
+            routes,
+            {alias: dict(path="generations/" + before["db"], sha256=before["db_sha256"])},
         )
         _approval(
             work,
@@ -169,10 +228,10 @@ def guard_proof(root: Path, work: Path, selection, head: str, m: dict, document:
                 attempt=attempt,
                 day=day,
             ),
-            old["binding_sha256"],
+            prepared,
             binding,
             m["db_sha256"],
-            document["tables"],
+            routes,
         )
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise ValueError(STOP) from exc
