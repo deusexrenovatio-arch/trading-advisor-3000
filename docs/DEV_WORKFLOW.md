@@ -210,3 +210,52 @@ Direct-main emergency requires both:
 - `AI_SHELL_EMERGENCY_MAIN_PUSH_REASON=<non-empty>`
 
 Emergency path is for incident containment only.
+
+## Windows Git protection
+
+Run from the reviewed checkout with Git for Windows in its standard Program Files
+location, 64-bit Python 3.12 and the task owner's PowerShell. Use absolute paths
+to one or two independent main checkouts. Save the original local config and
+info/exclude privately before first installation. One installation covers all
+linked worktrees. A new clone needs installation. The existing hook installer
+is independent.
+
+```powershell
+$roots = @('D:\example\dev', 'D:\example\production')
+foreach ($root in $roots) {
+    python -I -B -S scripts/install_git_safety.py --repo-root $root
+    if ($LASTEXITCODE) { throw 'Preview failed' }
+}
+# After reviewing the preview, install and register under the current account.
+foreach ($root in $roots) {
+    python -I -B -S scripts/install_git_safety.py --repo-root $root --apply
+    if ($LASTEXITCODE) { throw 'Installation failed' }
+}
+.\scripts\register_git_maintenance.ps1 -RepoRoots $roots -Apply
+```
+
+Omit `-Apply` for the scheduler preview. Use local MSK time. The daily task
+`TA3000-Git-Maintenance` runs at 12:30 while the user is logged on, without
+wake or catch-up. Deployment fetches should also pass `--no-auto-maintenance`.
+No production checkout switch, service restart or history rewrite is involved.
+Reapply from reviewed sources for upgrades. Resolve conflicts explicitly.
+
+The installed `.git/ta3000/bounded_repack.py --check` tests the Job and current
+conditions. Use Python with `-I -B -S`. Scheduled actions run sequentially.
+Check each store's `.git/ta3000/last-scheduled.json` for freshness, status,
+reason and metrics. Exit zero includes a safe skip. A scheduler exit code
+alone cannot confirm that either store was packed. Direct Git commands have
+local tuning only. The 4 GiB commit cap applies to the operator's Windows Job.
+
+Starts require 09:00 to 20:30 MSK, CPU at most 40%, at least 8 GiB each of
+available RAM, commit headroom and free disk, no detected Git contention,
+fewer than 80 packs, up to 512 MiB of loose objects and at least 256 reachable
+unpacked objects. CPU samples and time windows cannot rule out overlapping
+workloads. A ten-minute deadline bounds each operation. No automatic deletion
+or retry. Investigate stale reports, errors or repeated capacity skips before
+planning any separate cleanup. Retaining loose objects can increase disk use.
+
+For rollback disable the task, wait for the operator to exit, then restore only
+the affected local keys and added exclude rules against the private backup.
+Use `.git/ta3000/installation.json` to identify additions. Keep later edits and
+all Git objects. Other clones and application state remain independent.

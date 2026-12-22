@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_pre_push_cleans_git_context_and_preserves_gate_failure(monkeypatch):
     hook = runpy.run_path(str(ROOT / ".githooks" / "pre-push"))
+    # The hook and subprocess are simulated. Keep empty Git config values in
+    # the real Windows environment intact for later processes.
+    monkeypatch.setattr(os, "environ", dict(os.environ))
     monkeypatch.setenv("GIT_DIR", "outer-repository.git")
     monkeypatch.setenv("GIT_WORK_TREE", "outer-worktree")
     monkeypatch.setenv("GIT_INDEX_FILE", "outer-index")

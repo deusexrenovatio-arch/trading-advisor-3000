@@ -130,3 +130,32 @@ Sources: the user's scoped delivery instruction of 2026-11-04; `AGENTS.md`,
 `docs/agent/runtime.md`, `scripts/context_router.py` and the retired hook/bootstrap
 in baseline `92160367`. The delivery PR records independent review and checks;
 this record does not assert a production deployment.
+
+## Local Git maintenance on Windows (2026-12-22)
+
+The delivery shell owns Git housekeeping for each independent object store.
+Generated analytical data stays on disk under its product owner. Ordinary Git
+discovery excludes generated binary formats under artifacts. Tracked evidence
+and new text reports stay reviewable. An explicit forced add can bypass ignore
+rules. Shared worktrees use one configuration. A separate production clone
+needs a separate installation without checking out new application code.
+
+During the December deployment, auto-maintenance ran in a repository with
+41.73 GiB of loose objects. Windows reported low virtual memory. The individual
+process peak was unavailable. Disable opportunistic maintenance and bound delta
+search locally. Run the installed operator from the common Git directory so
+old branches and log retention cannot replace its code. Installation requires
+explicit opt-in. The operator owns no publication, data or cleanup authority.
+
+Use one daily Windows task with sequential actions and a shared mutex. The
+operator skips busy hosts, the night window, unsafe inventories and small
+batches. A 4 GiB Windows Job covers the process tree before packing starts.
+Permit incremental local packing only, retaining the original objects and
+existing packs. Repeated packing needs new eligible objects. Stop at the pack
+or loose limit and investigate separately. Automatic expiration would exceed
+the authority of this task. Direct Git invocations have local tuning only.
+
+Check effective configuration, per-store reports and an isolated real repack.
+Disable the task before rollback and restore prior local settings and exclusions.
+Reverting the PR alone leaves installed clones unchanged. Revisit the limits
+on sustained skips, growth or a change to the host or nightly schedule.
