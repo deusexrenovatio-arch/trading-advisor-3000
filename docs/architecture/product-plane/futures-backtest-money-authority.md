@@ -455,3 +455,30 @@ A retry against the approved head can complete a missing child. Each
 child records its actual bytes and remaining space. At 171 MiB per
 revision allow about 42 GiB per 250 new heads plus transient storage.
 Check available space before installation and monitor growth separately.
+
+### Guarded incremental recovery after the first compact night
+
+Decision accepted for historical Research. Deployment and acceptance require
+separate operator receipts. The first changed night after #312 exposed two
+different identities. The native reader checks the prepared catalog backed by
+the previous market file. The writer then seals a standalone catalog. Comparing
+the prepared binding to the previous selection blocks valid nights. Accepting
+either digest or trusting the event alone would lose the lineage check.
+
+[Guard verification](../../../deployment/duckdb-production/guard_proof.py)
+must reproduce the exact archived prepared binding from the approved source,
+previous physical catalog and public routes. Verify the previous selection,
+both native route sets and the sealed result independently. The retired patch
+file is unnecessary. Reject missing or ambiguous approvals. Revisit this rule
+if the native catalog layout, event sequence or binding encoding changes.
+
+For the first upgrade, [the incremental writer](../../../deployment/duckdb-production/night_money.py)
+may reuse the exact bootstrap revision 13 receipt as input only. Pin its
+original release and immutable receipt, verify all files and retain the same
+model and source archive. Never accept that exception for public reads or
+later receipts. Retire the exception once recovery from the bootstrap is no
+longer supported. A future model or archive change needs separate admission.
+Keep the previous app and store for rollback. Drain writers before switching
+configuration and retain the market head. Require [negative tests](../../../deployment/duckdb-production/verify_guard.py),
+an isolated retry against the approved head and a public read before closing
+recovery. No market replay or automatic full rebuild.
