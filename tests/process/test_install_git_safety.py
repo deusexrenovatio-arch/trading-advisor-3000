@@ -11,13 +11,20 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "scripts/install_git_safety.py"
 
 
-def call(root, *args, ok=True):
-    result = subprocess.run(args, cwd=root, text=True, capture_output=True, check=False, timeout=30)
+def call(root, *args, ok=True, overrides=None):
+    # A Git config value can legitimately be empty. Windows drops empty entries
+    # when restoring the process environment, so change only the child's copy.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    env.update(overrides or {})
+    result = subprocess.run(
+        args, cwd=root, text=True, capture_output=True, check=False, timeout=30, env=env
+    )
     assert (result.returncode == 0) is ok, result.stderr + result.stdout
     return result.stdout.strip()
 
 
-def install(root, *args, ok=True):
+def install(root, *args, ok=True, overrides=None):
     return call(
         root,
         sys.executable,
@@ -28,16 +35,12 @@ def install(root, *args, ok=True):
         str(root),
         *args,
         ok=ok,
+        overrides=overrides,
     )
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
-    for key in list(os.environ):
-        if key.startswith("GIT_"):
-            monkeypatch.delenv(key)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+def repo(tmp_path):
     base = tmp_path / "store with spaces"
     base.mkdir()
     call(base, "git", "init", "--quiet")
@@ -110,12 +113,11 @@ def test_settings_conflict_and_busy_store_leave_no_changes(repo):
     assert not (repo / ".git/ta3000").exists()
 
 
-def test_refuse_subdirectory_and_injected_git_dir(repo, monkeypatch):
+def test_refuse_subdirectory_and_injected_git_dir(repo):
     sub = repo / "sub"
     sub.mkdir()
     install(sub, "--apply", ok=False)
-    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
-    install(repo, "--apply", ok=False)
+    install(repo, "--apply", ok=False, overrides={"GIT_DIR": str(repo / ".git")})
     assert not (repo / ".git/ta3000").exists()
 
 
