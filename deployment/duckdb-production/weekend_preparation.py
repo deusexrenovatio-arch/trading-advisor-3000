@@ -182,12 +182,14 @@ def _producer():
     }
 
 
-def _publish(owner, reader, parent, output, as_of, check, *, recorded=None):
+def _publish(owner, reader, parent, output, as_of, check, *, recorded=None, expected=None):
     """Only historical replay accepts supplied pages. Never overlay a previous attempt."""
     replay = recorded is not None
     target = parent.location(output, replay)
     if target.exists():
         result = _read(parent, output, replay=replay)
+        if expected is not None:
+            require(set(result.bars["session_date"].to_pylist()) == set(expected), "changed fold")
         check()
         return result
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -199,6 +201,7 @@ def _publish(owner, reader, parent, output, as_of, check, *, recorded=None):
         require(calendar["path"] == digest(url.encode()) + ".json", "calendar path")
         page = json.loads(pinned(exchange.folder / calendar["path"], calendar["sha256"]))
         days = closed_dates(page, owner.schedule, parent.friday, as_of)
+        require(expected is None or expected == days, "calendar dispatch mismatch")
         if not days:
             return None
         bars = candles(owner, exchange, parent.secid, days, replay=replay)
@@ -319,7 +322,11 @@ def _read(parent, output, *, replay):
 
 
 def after_nightly(release, manifest, market, output, head, instrument):
-    """Optional serialized continuation after successful native and money publication."""
+    """Isolated pre-auction harness. The installed writer is exclusively week.catch_up."""
+    require(
+        not (release / "weekend-base.json").exists() and market.resolve() != Path("/market"),
+        "use the serialized nightly",
+    )
     as_of = datetime.now(MSK)
     if as_of.weekday() != 0 or as_of.time() >= time(6, 50):
         return None
@@ -336,6 +343,11 @@ def after_nightly(release, manifest, market, output, head, instrument):
         if parent is None:
             return None
         return _publish(owner, reader, parent, output, as_of, check)
+
+
+def verify_calendar(folder, head, days):
+    record = json.loads((folder / "calendar.json").read_bytes())
+    require(record["head"] == head and days and record["days"] == days, "calendar changed")
 
 
 def read_preparation(release, manifest, market, output, instrument, contract_id, monday):
@@ -388,7 +400,11 @@ def read_preparation(release, manifest, market, output, instrument, contract_id,
         parent = _friday(owner, reader, head, state, instrument)
         if parent is None or contract_id != parent.secid + "@MOEX":
             return None
-        return _read(parent, output, replay=False)
+        early = _read(parent, output, replay=False)
+        if early and (release / "weekend-base.json").exists():
+            dates = sorted(set(map(str, early.bars["session_date"].to_pylist())))
+            verify_calendar(parent.location(output, False).parent, head, dates)
+        return early
 
 
 def publish_requested(args):

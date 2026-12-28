@@ -13,7 +13,16 @@ days = api["closed_dates"]
 monday = datetime.fromisoformat("2026-12-21T02:00:00+03:00")
 friday = date(2026, 12, 18)
 rules = {
-    "rules": [dict(rule_id="moex-forts-weekend-public-2026", excluded_dates=[])],
+    "rules": [
+        dict(
+            rule_id="moex-forts-weekend-public-2026",
+            excluded_dates=[],
+            effective_from="2026-01-01",
+            effective_to=None,
+            weekdays=[6, 7],
+            applies_to=api["MARKET"],
+        )
+    ],
     "calendar_exceptions": [],
 }
 
@@ -48,7 +57,7 @@ def test_bad_flags(value):
     "clock",
     [
         "2026-12-20T18:59:59+03:00",
-        "2026-12-21T06:50:00+03:00",
+        "2026-12-21T18:00:00+03:00",
         "2026-12-21T02:00:00",
         "2026-12-22T02:00:00+03:00",
     ],
@@ -56,6 +65,12 @@ def test_bad_flags(value):
 def test_cutoff(clock):
     with pytest.raises(ValueError):
         days(calendar(), rules, friday, datetime.fromisoformat(clock))
+
+
+def test_late_recovery_does_not_change_the_fold():
+    assert days(calendar(), rules, friday, monday.replace(hour=13)) == days(
+        calendar(), rules, friday, monday
+    )
 
 
 def test_incomplete_or_conflicting():

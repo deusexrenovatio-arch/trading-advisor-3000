@@ -81,7 +81,10 @@ def build(owner, schema_reader, parent, days, bars, folder, version, created):
                 for d in days
             ],
         )
-        db.execute("""CREATE TEMP VIEW selected AS SELECT DISTINCT contract_id,instrument_id,
+        db.execute("""CREATE TEMP VIEW incoming AS FROM source;
+           CREATE TEMP VIEW old_raw AS SELECT instrument_id AS internal_id,
+             contract_id AS finam_symbol,source_timeframe AS timeframe,* FROM source LIMIT 0;
+           CREATE TEMP VIEW selected AS SELECT DISTINCT contract_id,instrument_id,
              moex_secid,timeframe,target_minutes,source_interval FROM source JOIN
              (VALUES ('15m',15,1),('1h',60,60),('4h',240,60))
              AS targets(timeframe,target_minutes,source_interval) USING(source_interval);

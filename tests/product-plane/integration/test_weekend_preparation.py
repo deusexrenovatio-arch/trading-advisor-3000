@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[3]
 PACKET = "acquisitions/2026-12-14/6ea02a85d7604e349e9f55047ef886e2"
 FRIDAY = "3a4b06946a0e474a843e8689c093aab5acd0659219ef6bd718df61485426b619"
 MONDAY = "f46c362f6f0151a7d115b19d20a52c3a46e3421e8f6349b889b3a7142dfcaf24"
-FINAL = "1248ff2ecd20ba3803f7c053b1b6b7c728a07b56b25e80b67f875564b5603ea3"
+EXPIRY = "1248ff2ecd20ba3803f7c053b1b6b7c728a07b56b25e80b67f875564b5603ea3"
+FINAL = "3dd62f66de1bfaa35e6cf6f4c9bfd4d4f412bd59f526afdf464d91453bd0a9ee"
 SCOPE = "3099c2a59bd4f305738dfda1d01ea2b740e6108757c54e6a2baca609a9b54736"
 INPUT = "a638fadaed60f2f9c742e4f20e6a10b8217e3f1de934821c0befb6089c8c33cb"
 CAL = "4e21943013324db63375a54fa581d52321b558a951aeb8cc6c32f5c866dc323d"
@@ -370,7 +371,12 @@ def simulated_monday(api, owner, root, reader, exchange, expected):
                 and result.economics["step_price_rub"] == 8.27937
             )
             assert "1d" in result.indicators["timeframe"].to_pylist()
-            assert result.day_final and result.version == final_head and result.bars.num_rows == 189
+            assert result.day_final and result.version == final_head and result.bars.num_rows == 190
+            from weekend_reader import compare
+
+            differences = compare(first, result)
+            assert differences["matched"] == 97 and len(differences["removed_bars"]) == 3
+            assert sum(k[-1] == "volume" for k in differences["revised"]) == 37
             assert (
                 sum(
                     r["volume"]
@@ -633,8 +639,10 @@ def exercise(root, out):
     summary = {}
     with api._selected(market) as (reader, head, state, check):
         assert head == FINAL
-        check_expiry_week(api, owner, reader, head, state)
-        assert api._friday(owner, reader, head, state, "FUT_SPYF") is None
+        previous, expiry = api.accepted_session(market, head, date(2026, 12, 18))
+        assert previous == EXPIRY
+        check_expiry_week(api, owner, reader, previous, expiry)
+        assert api._friday(owner, reader, previous, expiry, "FUT_SPYF") is None
         assert (
             api.read_preparation(
                 release, manifest, market, out, "FUT_SPYF", "SFZ6@MOEX", date(2026, 12, 21)
@@ -642,7 +650,7 @@ def exercise(root, out):
             is None
         )
         current = api._friday(owner, reader, head, state, "FUT_BR")
-        assert current.secid == "BRF7" and current.revision == 13
+        assert current.secid == "BRF7" and current.revision == 19
         for instrument, contract in contracts.items():
             secid = contract["moex_secid"]
             assert contract["session_date"] == base["session"]
@@ -710,7 +718,14 @@ def exercise(root, out):
             if instrument == "FUT_BR":
                 rejected_inputs(api, owner, reader, parent, exchange, cutoff)
                 simulated_monday(api, owner, root, reader, exchange, result)
-                assert (raw.num_rows, len(prior), len(complete)) == (705, 100, 192)
+                # r19 also retains the proved Monday 23:00 partial hour.
+                late = [
+                    r
+                    for r in complete.values()
+                    if r["timeframe"] == "1h" and r["ts"].astimezone(api.MSK).hour == 23
+                ]
+                assert [r["volume"] for r in late] == [9183]
+                assert (raw.num_rows, len(prior), len(complete)) == (705, 100, 193)
                 assert daily[0]["volume"] == 346507
                 assert min(table["bar_start_ts"].to_pylist()).astimezone(api.MSK).hour == 9
                 assert any(
@@ -732,7 +747,10 @@ def exercise(root, out):
                 margin=result.economics["initial_margin"],
             )
             print(instrument, summary[instrument], flush=True)
-    for k, total in dict(cells=208495, defined=190512, vp_ok=53, crosses=252).items():
+    # r19 includes repaired history. At the 13 December single-price opening
+    # SVZ6 now equals VWAP exactly. The next hourly close crosses above it.
+    assert summary["FUT_SILV"]["analysis"]["crosses"] == 21
+    for k, total in dict(cells=208495, defined=190512, vp_ok=53, crosses=253).items():
         assert sum(r["analysis"][k] for r in summary.values()) == total
     (out / "readback.json").write_text(
         json.dumps(

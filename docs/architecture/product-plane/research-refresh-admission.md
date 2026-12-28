@@ -271,3 +271,42 @@ contracts, strict prefix checks, immutable reference values for the added
 fields, unchanged signal policy, full keyed before/after comparison including
 NULL masks, and a temporary public-reader transition with corrections.
 API-only staging. No scheduler, live deployment, full recompute or UI claim.
+
+## Weekend preparation in the native night (2026-12-28)
+
+Product-plane contract change. Keep the current operating bundle and worker,
+money application, controller, schedule and corrections. Seal a narrow
+release overlay on the verified d68191a68f96 manifest. Retain the exact
+base manifest in the read-only release to attest imported owners without
+a circular self-hash. Verify the complete installed inventory and guard
+pin at cutover. Use the existing Linux image and native dependency tuple,
+with separate historical proof for that tuple. Roll back the three
+deployment components together while drained. Never reverse market state
+to roll back this supplement.
+
+Connect the existing calendar dispatch's non-advancing branch after
+selection and money verification, still under both week and night locks.
+On Monday with a selected Friday, prepare the accepted roll universe one
+instrument at a time under /work/weekend. Include closed weekends only
+on positive ISS evidence for this year and this Monday, inside the
+pinned open-ended FORTS weekend rule. Reject unsupported exceptions and
+cross-year folds. Closed holidays produce no publication. Use the same
+entry on an ordinary retry, accepting late recovery on that Monday only
+before 18:00 Moscow. Recheck before rename. Preserve actual acquisition
+and observation times, never claim pre-auction availability from a late
+receipt. The target remains the 02:00 schedule before 06:50. No Monday
+candles, fixing, D1 or OI enter the supplement.
+
+Keep the existing head protocol and independent mandatory valuation.
+Record per-instrument versions, ineligible fronts, closed days and failures
+in a separate run receipt. Reject inconsistent inputs per instrument,
+retain successful independent results, surface degraded coverage and
+allow retries. A supplement failure must not block native recovery or
+change official QC. Never start a second scheduler or writer. Separate
+native runtime commands expose the same verified context for Calculator
+and Review and keyed reconciliation of an explicit early receipt against
+selected official close. The normal read never needs a stale supplement.
+Report missing or revised values without filling them from the old copy.
+Revisit on calendar or kernel change, recurring partial coverage or
+unacceptable runtime. Validate the real ISS route, selection, valuation,
+locks, consumer and replay independently of live morning timing.
