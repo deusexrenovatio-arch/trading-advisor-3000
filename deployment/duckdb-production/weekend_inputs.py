@@ -14,7 +14,8 @@ MSK = ZoneInfo("Europe/Moscow")
 MARKET = {"engine": "futures", "market": "forts"}
 CALENDAR = "https://iss.moex.com/iss/apps/calendar/events.json?iss.meta=off&iss.only=off_days&year="
 SCHEDULE = "provider/session_schedule_rules.20261207.json"
-RELEASE_PIN = "b26beca6f87758a53499bcd84a7d2805c6bfa5362265f02e66590946a7fd339a"
+RELEASE_PIN = "d68191a68f96bf3579df838bf76b3ffb9eda93e09f25204ef2ef4acf2863f47f"
+RECOVERY_END = time(18)
 
 
 def require(condition, message):
@@ -118,7 +119,7 @@ def check_target(rules, target):
     require(
         target.weekday() == 0
         and date(2026, 7, 14) <= target - timedelta(days=3)
-        and target.year == 2026
+        and target.year == (target - timedelta(days=3)).year
         and not exceptions(rules, target),
         "unsupported Monday session",
     )
@@ -130,10 +131,17 @@ def closed_dates(page, rules, friday, as_of):
     target = local.date()
     check_target(rules, target)
     require(
-        target == friday + timedelta(days=3) and local.time() < time(6, 50),
-        "expected Monday before opening auction on a closed Friday parent",
+        target == friday + timedelta(days=3) and local.time() < RECOVERY_END,
+        "expected Monday before recovery cutoff on a closed Friday parent",
     )
     (weekend,) = [r for r in rules["rules"] if r["rule_id"] == "moex-forts-weekend-public-2026"]
+    require(
+        weekend["effective_from"] <= str(friday)
+        and (not weekend["effective_to"] or str(target) <= weekend["effective_to"])
+        and weekend["weekdays"] == [6, 7]
+        and weekend["applies_to"] == MARKET,
+        "expired weekend rule",
+    )
     result = []
     for offset in (1, 2):
         day = friday + timedelta(days=offset)

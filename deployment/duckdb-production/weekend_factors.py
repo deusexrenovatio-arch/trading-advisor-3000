@@ -38,7 +38,10 @@ def runtime():
     )
     require(
         versions
-        == dict(pandas="2.3.3", numpy="2.4.4", ta="0.4.47", duckdb="2.0.1", arrow="21.0.0"),
+        in (
+            dict(pandas="2.3.3", numpy="2.4.4", ta="0.4.47", duckdb="2.0.1", arrow="21.0.0"),
+            dict(pandas="2.3.3", numpy="2.5.4", ta="0.4.47", duckdb="2.0.0", arrow="21.0.0"),
+        ),
         "unsupported feature runtime",
     )
     return dict(versions=versions, profiles=VERSIONS, policy=policy.INDICATOR_USAGE_POLICY_ID)

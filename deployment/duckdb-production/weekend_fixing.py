@@ -17,12 +17,17 @@ URL = (
 
 def accepted_session(market, head, day):
     later = date.max
+    seen = set()
     while True:
         require(re.fullmatch("[a-f0-9]{64}", head), "invalid market chain")
+        require(head not in seen, "cyclic market chain")
+        seen.add(head)
         doc = json.loads((market / "generations" / (head + ".json")).read_bytes())
         require(digest(encode(doc)) == head, "changed fixing manifest")
         session = date.fromisoformat(doc["session"])
-        require(day <= session < later, "missing accepted session")
+        # A correction can supersede an accepted generation for the same session.
+        # Walking backwards from the selector returns the latest such generation first.
+        require(day <= session <= later, "missing accepted session")
         if session == day:
             return head, doc
         later, head = session, doc["previous"]
