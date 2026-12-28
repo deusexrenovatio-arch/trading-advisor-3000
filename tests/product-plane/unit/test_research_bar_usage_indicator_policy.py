@@ -95,6 +95,11 @@ def _view(ts_index: int, close: float, *, usage_profile: str) -> ResearchBarView
         high=close + 1.0,
         low=close - 1.0,
         close=close,
+        # A continuous-front row needs explicit native prices even before its first roll.
+        native_open=close - 0.5,
+        native_high=close + 1.0,
+        native_low=close - 1.0,
+        native_close=close,
         volume=1000 + ts_index,
         open_interest=2000 + ts_index,
         session_date=ts.date().isoformat(),
