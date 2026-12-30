@@ -14,8 +14,6 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     delta_table_column_value_counts,
     delta_table_columns,
     has_delta_log,
-    read_delta_table_frame,
-    read_delta_table_rows,
 )
 from trading_advisor_3000.product_plane.research.jobs._common import (
     validate_research_contracts as validate_research_contracts,
@@ -23,9 +21,7 @@ from trading_advisor_3000.product_plane.research.jobs._common import (
 from trading_advisor_3000.product_plane.research.jobs._common import (
     write_json,
 )
-from trading_advisor_3000.product_plane.research.registry_store import (
-    append_rankings_index,
-    append_run_stats_index,
+from trading_advisor_3000.product_plane.research.jobs.preparation_registry import (
     registry_output_paths,
 )
 
@@ -47,17 +43,7 @@ RUN_SUMMARY_SCHEMA = Path(
     "src/trading_advisor_3000/product_plane/contracts/schemas/research_run_summary.v1.json"
 )
 STATUS_VALUES = {"queued", "running", "success", "failed", "blocked"}
-TARGET_STEPS = {
-    "data_prep": ("research_data_prep",),
-    "backtest": ("research_data_prep", "strategy_registry_refresh", "backtest", "ranking"),
-    "projection": (
-        "research_data_prep",
-        "strategy_registry_refresh",
-        "backtest",
-        "ranking",
-        "projection",
-    ),
-}
+TARGET_STEPS = {"data_prep": ("research_data_prep",)}
 DATA_PREP_TABLES = (
     "continuous_front_bars",
     "continuous_front_roll_events",
@@ -297,144 +283,13 @@ def _build_terminal_summary(
     return summary
 
 
-def _rate(count: object, total_seconds: float) -> float:
-    try:
-        value = float(count)
-    except (TypeError, ValueError):
-        value = 0.0
-    return round(value / max(total_seconds, 1e-9), 6)
-
-
 def _build_duration_metrics(
     *,
     total_seconds: float,
     rows_by_table: dict[str, Any],
     results_root: Path | None = None,
 ) -> dict[str, float]:
-    backtest_seconds = _backtest_stage_seconds(results_root) if results_root is not None else None
-    throughput_seconds = backtest_seconds or total_seconds
-    metrics = {
-        "total_seconds": total_seconds,
-        "optimizer_trials_per_second": _rate(
-            rows_by_table.get("research_optimizer_trials", 0), throughput_seconds
-        ),
-        "backtest_runs_per_second": _rate(
-            rows_by_table.get("research_backtest_runs", 0), throughput_seconds
-        ),
-        "strategy_stats_per_second": _rate(
-            rows_by_table.get("research_strategy_stats", 0), throughput_seconds
-        ),
-        "trade_records_per_second": _rate(
-            rows_by_table.get("research_trade_records", 0), throughput_seconds
-        ),
-        "order_records_per_second": _rate(
-            rows_by_table.get("research_order_records", 0), throughput_seconds
-        ),
-        "campaign_optimizer_trials_per_second": _rate(
-            rows_by_table.get("research_optimizer_trials", 0), total_seconds
-        ),
-        "campaign_backtest_runs_per_second": _rate(
-            rows_by_table.get("research_backtest_runs", 0), total_seconds
-        ),
-        "campaign_strategy_stats_per_second": _rate(
-            rows_by_table.get("research_strategy_stats", 0), total_seconds
-        ),
-        "campaign_trade_records_per_second": _rate(
-            rows_by_table.get("research_trade_records", 0), total_seconds
-        ),
-        "campaign_order_records_per_second": _rate(
-            rows_by_table.get("research_order_records", 0), total_seconds
-        ),
-        "ranking_rows_per_campaign_second": _rate(
-            rows_by_table.get("research_strategy_rankings", 0), total_seconds
-        ),
-    }
-    if backtest_seconds is not None:
-        metrics["backtest_duration_seconds"] = round(backtest_seconds, 6)
-    return metrics
-
-
-def _backtest_stage_seconds(results_root: Path) -> float | None:
-    batch_path = results_root / "research_backtest_batches.delta"
-    if not has_delta_log(batch_path):
-        return None
-    rows = _read_projected_delta_records(batch_path, columns=["duration_seconds"])
-    durations: list[float] = []
-    for row in rows:
-        try:
-            duration = float(row.get("duration_seconds", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            duration = 0.0
-        if duration > 0:
-            durations.append(duration)
-    if not durations:
-        return None
-    return sum(durations)
-
-
-def _optimizer_status_counts(rows: list[dict[str, object]]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for row in rows:
-        status = str(row.get("status", ""))
-        counts[status] = counts.get(status, 0) + 1
-    return dict(sorted(counts.items()))
-
-
-def _study_config_dict(value: object) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return {str(key): item for key, item in value.items()}
-    if isinstance(value, str) and value.strip():
-        try:
-            payload = json.loads(value)
-        except json.JSONDecodeError:
-            return {}
-        if isinstance(payload, dict):
-            return {str(key): item for key, item in payload.items()}
-    return {}
-
-
-def _json_value(value: object) -> object:
-    if isinstance(value, str) and value.strip():
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError:
-            return value
-    return value
-
-
-def _optimizer_digest(results_root: Path) -> dict[str, Any]:
-    studies_path = results_root / "research_optimizer_studies.delta"
-    trials_path = results_root / "research_optimizer_trials.delta"
-    study_rows = read_delta_table_rows(studies_path) if has_delta_log(studies_path) else []
-    trial_rows = read_delta_table_rows(trials_path) if has_delta_log(trials_path) else []
-    batch_counts: list[int] = []
-    fixed_parameters: dict[str, object] = {}
-    observed_unique_value_counts: dict[str, int] = {}
-    for row in study_rows:
-        config = _study_config_dict(row.get("study_config_json", {}))
-        if "ask_tell_batch_count" in config:
-            batch_counts.append(int(config.get("ask_tell_batch_count", 0) or 0))
-        diagnostics = config.get("parameter_space_diagnostics", {})
-        if isinstance(diagnostics, dict):
-            raw_fixed = diagnostics.get("fixed_parameters", {})
-            if isinstance(raw_fixed, dict):
-                fixed_parameters.update({str(key): value for key, value in raw_fixed.items()})
-            raw_counts = diagnostics.get("observed_unique_value_counts", {})
-            if isinstance(raw_counts, dict):
-                for key, value in raw_counts.items():
-                    observed_unique_value_counts[str(key)] = max(
-                        observed_unique_value_counts.get(str(key), 0),
-                        int(value or 0),
-                    )
-    return {
-        "study_count": len(study_rows),
-        "trial_count": len(trial_rows),
-        "trial_status_counts": _optimizer_status_counts(trial_rows),
-        "ask_tell_batch_count_min": min(batch_counts) if batch_counts else 0,
-        "ask_tell_batch_count_max": max(batch_counts) if batch_counts else 0,
-        "fixed_parameters": dict(sorted(fixed_parameters.items())),
-        "observed_unique_value_counts": dict(sorted(observed_unique_value_counts.items())),
-    }
+    return {"total_seconds": total_seconds}
 
 
 def _build_result_digest(
@@ -449,158 +304,19 @@ def _build_result_digest(
     reused_steps: Sequence[str] = (),
     force_rematerialize: bool = False,
 ) -> dict[str, Any] | None:
-    data_prep_proof = (
-        _build_data_prep_proof_digest(
-            materialized_root=materialized_root,
-            output_paths=output_paths or {},
-            rows_by_table=rows_by_table or {},
-            executed_steps=executed_steps,
-            reused_steps=reused_steps,
-            force_rematerialize=force_rematerialize,
-        )
-        if materialized_root is not None
-        else None
+    if target_stage != "data_prep":
+        raise CampaignBlockedError("only data preparation can use the materialization report")
+    if materialized_root is None:
+        return None
+    proof = _build_data_prep_proof_digest(
+        materialized_root=materialized_root,
+        output_paths=output_paths or {},
+        rows_by_table=rows_by_table or {},
+        executed_steps=executed_steps,
+        reused_steps=reused_steps,
+        force_rematerialize=force_rematerialize,
     )
-    if target_stage == "data_prep":
-        return {"data_prep_proof": data_prep_proof} if data_prep_proof is not None else None
-
-    ranking_path = results_root / "research_strategy_rankings.delta"
-    ranking_rows = _read_projected_delta_records(
-        ranking_path,
-        columns=[
-            "strategy_instance_id",
-            "family_key",
-            "contract_id",
-            "timeframe",
-            "rank",
-            "score_total",
-            "objective_score",
-            "parameter_stability_score",
-            "slippage_sensitivity_score",
-            "policy_failure_reasons_json",
-            "qualifies_for_projection",
-        ],
-    )
-    evaluation_path = results_root / "research_strategy_evaluation_profiles.delta"
-    evaluation_rows = _read_projected_delta_records(
-        evaluation_path,
-        columns=[
-            "evaluation_profile_id",
-            "strategy_instance_id",
-            "family_key",
-            "contract_id",
-            "timeframe",
-            "verdict",
-            "promotion_state",
-            "paper_signal_ready",
-            "paper_trade_ready",
-            "live_candidate_ready",
-            "blocker_reasons_json",
-            "missing_data_json",
-            "evidence_snapshot_json",
-        ],
-    )
-    ranking_sorted = sorted(
-        ranking_rows,
-        key=lambda row: (
-            float(row.get("score_total", 0.0) or 0.0),
-            float(row.get("objective_score", 0.0) or 0.0),
-            -int(row.get("rank", 0)),
-        ),
-        reverse=True,
-    )
-    ranking_top_rows = [_digest_ranking_row(row) for row in ranking_sorted[:5]]
-    projection_eligible_top_rows = [
-        _digest_ranking_row(row)
-        for row in ranking_sorted
-        if bool(row.get("qualifies_for_projection", False))
-    ][:5]
-    evaluation_by_verdict: dict[str, int] = {}
-    for row in evaluation_rows:
-        verdict = str(row.get("verdict", ""))
-        evaluation_by_verdict[verdict] = evaluation_by_verdict.get(verdict, 0) + 1
-    digest: dict[str, Any] = {
-        "runtime_metrics": duration_metrics or {},
-        "rows_by_table": dict(rows_by_table or {}),
-        "optimizer": _optimizer_digest(results_root),
-        "projection_qualified_count": sum(
-            1 for row in ranking_rows if bool(row.get("qualifies_for_projection", False))
-        ),
-        "strategy_evaluation_count": len(evaluation_rows),
-        "strategy_evaluations_by_verdict": dict(sorted(evaluation_by_verdict.items())),
-        "paper_signal_ready_count": sum(
-            1 for row in evaluation_rows if bool(row.get("paper_signal_ready", False))
-        ),
-        "paper_trade_ready_count": sum(
-            1 for row in evaluation_rows if bool(row.get("paper_trade_ready", False))
-        ),
-        "live_candidate_ready_count": sum(
-            1 for row in evaluation_rows if bool(row.get("live_candidate_ready", False))
-        ),
-        "strategy_evaluation_top_rows": [
-            _digest_strategy_evaluation(row) for row in evaluation_rows[:5]
-        ],
-        "ranking_top_rows": ranking_top_rows,
-        "best_overall_rows": ranking_top_rows,
-        "projection_eligible_top_rows": projection_eligible_top_rows,
-    }
-    if data_prep_proof is not None:
-        digest["data_prep_proof"] = data_prep_proof
-    if target_stage == "projection":
-        candidate_path = results_root / "research_signal_candidates.delta"
-        candidate_rows = _read_projected_delta_records(
-            candidate_path,
-            columns=["strategy_instance_id", "timeframe"],
-        )
-        by_strategy: dict[str, int] = {}
-        by_timeframe: dict[str, int] = {}
-        for row in candidate_rows:
-            strategy = str(row.get("strategy_instance_id", ""))
-            timeframe = str(row.get("timeframe", ""))
-            by_strategy[strategy] = by_strategy.get(strategy, 0) + 1
-            by_timeframe[timeframe] = by_timeframe.get(timeframe, 0) + 1
-        digest["candidate_count"] = len(candidate_rows)
-        digest["candidate_rows_by_strategy"] = dict(sorted(by_strategy.items()))
-        digest["candidate_rows_by_timeframe"] = dict(sorted(by_timeframe.items()))
-    return digest
-
-
-def _digest_ranking_row(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "strategy_instance_id": str(row.get("strategy_instance_id", "")),
-        "family_key": str(row.get("family_key", "")),
-        "contract_id": str(row.get("contract_id", "")),
-        "timeframe": str(row.get("timeframe", "")),
-        "rank": int(row.get("rank", 0)),
-        "score_total": round(float(row.get("score_total", 0.0) or 0.0), 6),
-        "objective_score": round(float(row.get("objective_score", 0.0) or 0.0), 6),
-        "parameter_stability_score": round(
-            float(row.get("parameter_stability_score", 0.0) or 0.0), 6
-        ),
-        "slippage_sensitivity_score": round(
-            float(row.get("slippage_sensitivity_score", 0.0) or 0.0), 6
-        ),
-        "qualifies_for_projection": bool(row.get("qualifies_for_projection", False)),
-        "policy_failure_reasons": _json_value(row.get("policy_failure_reasons_json", ())),
-    }
-
-
-def _digest_strategy_evaluation(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "evaluation_profile_id": str(row.get("evaluation_profile_id", "")),
-        "strategy_instance_id": str(row.get("strategy_instance_id", "")),
-        "family_key": str(row.get("family_key", "")),
-        "contract_id": str(row.get("contract_id", "")),
-        "timeframe": str(row.get("timeframe", "")),
-        "verdict": str(row.get("verdict", "")),
-        "promotion_state": str(row.get("promotion_state", "")),
-        "paper_signal_ready": bool(row.get("paper_signal_ready", False)),
-        "paper_trade_ready": bool(row.get("paper_trade_ready", False)),
-        "live_candidate_ready": bool(row.get("live_candidate_ready", False)),
-        "blocker_reasons": _json_value(row.get("blocker_reasons_json", ())),
-        "missing_data": _json_value(row.get("missing_data_json", ())),
-        "evidence_snapshot": _json_value(row.get("evidence_snapshot_json", {})),
-    }
+    return {"data_prep_proof": proof}
 
 
 def _build_data_prep_proof_digest(
@@ -640,13 +356,6 @@ def _build_data_prep_proof_digest(
     }
 
 
-def _read_projected_delta_records(path: Path, *, columns: list[str]) -> list[dict[str, Any]]:
-    if not has_delta_log(path):
-        return []
-    frame = read_delta_table_frame(path, columns=columns)
-    return [{str(key): value for key, value in row.items()} for row in frame.to_dict("records")]
-
-
 def _write_publish_commit(
     *,
     final_results_root: Path,
@@ -675,123 +384,6 @@ def _campaign_registry_output_paths(*, registry_root: Path) -> dict[str, str]:
             "research_strategy_notes",
         )
     }
-
-
-def _publish_global_indices(*, registry_root: Path, results_root: Path) -> dict[str, str]:
-    stats_path = results_root / "research_strategy_stats.delta"
-    ranking_path = results_root / "research_strategy_rankings.delta"
-    published_paths: dict[str, str] = {}
-    if has_delta_log(stats_path):
-        append_run_stats_index(
-            registry_root=registry_root,
-            rows=[
-                {
-                    "campaign_run_id": row["campaign_run_id"],
-                    "backtest_run_id": row["backtest_run_id"],
-                    "strategy_instance_id": row["strategy_instance_id"],
-                    "strategy_template_id": row["strategy_template_id"],
-                    "family_id": row["family_id"],
-                    "family_key": row["family_key"],
-                    "dataset_version": row["dataset_version"],
-                    "instrument_id": row["instrument_id"],
-                    "contract_id": row["contract_id"],
-                    "timeframe": row["timeframe"],
-                    "window_id": row["window_id"],
-                    "total_return": row["total_return"],
-                    "sharpe": row["sharpe"],
-                    "sortino": row["sortino"],
-                    "calmar": row["calmar"],
-                    "max_drawdown": row["max_drawdown"],
-                    "profit_factor": row["profit_factor"],
-                    "win_rate": row["win_rate"],
-                    "trade_count": row["trade_count"],
-                    "turnover": row["turnover"],
-                    "commission_total": row["commission_total"],
-                    "slippage_total": row["slippage_total"],
-                    "status": row["status"],
-                    "created_at": row["created_at"],
-                }
-                for row in _read_projected_delta_records(
-                    stats_path,
-                    columns=[
-                        "campaign_run_id",
-                        "backtest_run_id",
-                        "strategy_instance_id",
-                        "strategy_template_id",
-                        "family_id",
-                        "family_key",
-                        "dataset_version",
-                        "instrument_id",
-                        "contract_id",
-                        "timeframe",
-                        "window_id",
-                        "total_return",
-                        "sharpe",
-                        "sortino",
-                        "calmar",
-                        "max_drawdown",
-                        "profit_factor",
-                        "win_rate",
-                        "trade_count",
-                        "turnover",
-                        "commission_total",
-                        "slippage_total",
-                        "status",
-                        "created_at",
-                    ],
-                )
-            ],
-        )
-        published_paths["research_run_stats_index"] = (
-            registry_root / "research_run_stats_index.delta"
-        ).as_posix()
-    if has_delta_log(ranking_path):
-        append_rankings_index(
-            registry_root=registry_root,
-            rows=[
-                {
-                    "campaign_run_id": row["campaign_run_id"],
-                    "ranking_id": row["ranking_id"],
-                    "strategy_instance_id": row["strategy_instance_id"],
-                    "backtest_run_id": row["backtest_run_id"],
-                    "family_id": row["family_id"],
-                    "family_key": row["family_key"],
-                    "dataset_version": row["dataset_version"],
-                    "timeframe": row["timeframe"],
-                    "rank": row["rank"],
-                    "objective_score": row["objective_score"],
-                    "score_total": row["score_total"],
-                    "qualifies_for_projection": row["qualifies_for_projection"],
-                    "ranking_policy_version": row["ranking_policy_id"],
-                    "rank_reason_json": row["rank_reason_json"],
-                    "created_at": row["created_at"],
-                }
-                for row in _read_projected_delta_records(
-                    ranking_path,
-                    columns=[
-                        "campaign_run_id",
-                        "ranking_id",
-                        "strategy_instance_id",
-                        "backtest_run_id",
-                        "family_id",
-                        "family_key",
-                        "dataset_version",
-                        "timeframe",
-                        "rank",
-                        "objective_score",
-                        "score_total",
-                        "qualifies_for_projection",
-                        "ranking_policy_id",
-                        "rank_reason_json",
-                        "created_at",
-                    ],
-                )
-            ],
-        )
-        published_paths["research_rankings_index"] = (
-            registry_root / "research_rankings_index.delta"
-        ).as_posix()
-    return published_paths
 
 
 def _build_artifacts_index(

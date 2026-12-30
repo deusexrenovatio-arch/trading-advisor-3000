@@ -11,7 +11,7 @@ from pathlib import Path
 import duckdb
 import pyarrow as pa
 
-from ..strategies.registry_schema import phase_stg01_strategy_store_contract
+from ..strategies.storage import phase_stg01_strategy_store_contract
 from .results import backtest_store_contract, results_store_contract
 
 BATCH = {

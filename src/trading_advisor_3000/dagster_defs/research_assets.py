@@ -50,19 +50,6 @@ from trading_advisor_3000.product_plane.research.admission import (
     issue_admission,
     validate_admission,
 )
-from trading_advisor_3000.product_plane.research.backtests import (
-    DEFAULT_RANKING_MAX_DRAWDOWN_CAP,
-    DEFAULT_RANKING_METRIC_ORDER,
-    DEFAULT_RANKING_MIN_FOLD_COUNT,
-    DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
-    DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
-    DEFAULT_RANKING_MIN_SLIPPAGE_SCORE,
-    DEFAULT_RANKING_MIN_TRADE_COUNT,
-    DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
-    DEFAULT_RANKING_POLICY_ID,
-    DEFAULT_RANKING_STRESS_SLIPPAGE_BPS,
-    SIZING_MODE_RISK_PER_TRADE,
-)
 from trading_advisor_3000.product_plane.research.continuous_front import (
     CONTINUOUS_FRONT_TABLES,
     continuous_front_store_contract,
@@ -92,8 +79,7 @@ from trading_advisor_3000.product_plane.research.indicators import (
     indicator_store_contract,
     materialize_indicator_frames,
 )
-from trading_advisor_3000.product_plane.research.jobs.strategy import research_backtest_job
-from trading_advisor_3000.product_plane.research.registry_store import (
+from trading_advisor_3000.product_plane.research.jobs.preparation_registry import (
     build_campaign_id,
     build_campaign_run_id,
     research_registry_root,
@@ -101,9 +87,7 @@ from trading_advisor_3000.product_plane.research.registry_store import (
     write_campaign_run,
     write_strategy_note,
 )
-from trading_advisor_3000.product_plane.research.strategies.families import (
-    phase_stg02_family_adapters,
-)
+from trading_advisor_3000.product_plane.research.jobs.strategy import research_backtest_job
 from trading_advisor_3000.spark_jobs import (
     DEFAULT_SPARK_MASTER,
     run_continuous_front_spark_job,
@@ -224,38 +208,6 @@ MOEX_RESEARCH_BAR_REBUILD_ASSETS = (
 )
 MOEX_INDICATOR_REBUILD_ASSETS = ("research_indicator_frames",)
 MOEX_DERIVED_INDICATOR_REBUILD_ASSETS = ("research_derived_indicator_frames",)
-
-STRATEGY_REGISTRY_REFRESH_ASSETS = (
-    "research_strategy_families",
-    "research_strategy_templates",
-    "research_strategy_template_modules",
-)
-
-STRATEGY_REGISTRY_REFRESH_EXECUTION_ASSETS = (
-    "research_datasets",
-    *STRATEGY_REGISTRY_REFRESH_ASSETS,
-)
-
-RESEARCH_BACKTEST_ASSETS = (
-    "research_backtest_batches",
-    "research_strategy_search_specs",
-    "research_vbt_search_runs",
-    "research_optimizer_studies",
-    "research_optimizer_trials",
-    "research_vbt_param_results",
-    "research_vbt_param_gate_events",
-    "research_vbt_ephemeral_indicator_cache",
-    "research_strategy_promotion_events",
-    "research_backtest_runs",
-    "research_strategy_stats",
-    "research_trade_records",
-    "research_order_records",
-    "research_drawdown_records",
-    "research_strategy_rankings",
-    "research_strategy_evaluation_profiles",
-)
-
-RESEARCH_PROJECTION_ASSETS = ("research_signal_candidates",)
 
 RESEARCH_ASSET_KEYS = (
     RESEARCH_CAMPAIGN_CONTEXT_ASSET,
@@ -471,6 +423,10 @@ def research_asset_specs() -> list[AssetSpec]:
 
 
 def _default_strategy_space() -> dict[str, object]:
+    from trading_advisor_3000.product_plane.research.strategies.families import (
+        phase_stg02_family_adapters,
+    )
+
     return {
         "family_keys": [
             adapter.family_manifest.family_key for adapter in phase_stg02_family_adapters()
@@ -529,40 +485,6 @@ def _research_config_schema() -> dict[str, object]:
         "volume_profile_raw_1m_table_path": Field(str, default_value="", is_required=False),
         "volume_profile_tick_size_by_instrument": Field(dict, default_value={}, is_required=False),
         "code_version": str,
-        "strategy_space": dict,
-        "strategy_space_id": str,
-        "search_specs": [dict],
-        "combination_count": int,
-        "param_batch_size": int,
-        "series_batch_size": int,
-        "backtest_timeframe": str,
-        "backtest_contract_ids": [str],
-        "backtest_instrument_ids": [str],
-        "fees_bps": float,
-        "slippage_bps": float,
-        "allow_short": bool,
-        "window_count": int,
-        "sizing_mode": Field(str, default_value=SIZING_MODE_RISK_PER_TRADE, is_required=False),
-        "risk_per_trade_pct": Field(float, default_value=0.01, is_required=False),
-        "max_contracts": Field(int, default_value=0, is_required=False),
-        "max_margin_fraction": Field(float, default_value=1.0, is_required=False),
-        "commission_per_contract": Field(float, default_value=0.0, is_required=False),
-        "slippage_ticks": Field(float, default_value=0.0, is_required=False),
-        "ranking_policy_id": str,
-        "ranking_metric_order": [str],
-        "require_out_of_sample_pass": bool,
-        "min_trade_count": int,
-        "min_trade_count_per_fold": int,
-        "min_fold_count": int,
-        "max_drawdown_cap": float,
-        "min_positive_fold_ratio": float,
-        "stress_slippage_bps": float,
-        "min_parameter_stability": float,
-        "min_slippage_score": float,
-        "selection_policy": str,
-        "max_candidates_per_partition": int,
-        "min_robust_score": float,
-        "decision_lag_bars_max": int,
     }
 
 
@@ -744,37 +666,6 @@ def _campaign_research_config(
             common["continuous_front_indicator_sidecar_materialization_mode"]
         ),
         code_version="dagster-first-research-campaign",
-        strategy_space=dict(common["strategy_space"]),
-        param_batch_size=int(common["param_batch_size"]),
-        series_batch_size=int(common["series_batch_size"]),
-        backtest_timeframe=str(common["backtest_timeframe"]),
-        backtest_contract_ids=tuple(str(item) for item in common["backtest_contract_ids"]),
-        backtest_instrument_ids=tuple(str(item) for item in common["backtest_instrument_ids"]),
-        fees_bps=float(common["fees_bps"]),
-        slippage_bps=float(common["slippage_bps"]),
-        allow_short=bool(common["allow_short"]),
-        window_count=int(common["window_count"]),
-        sizing_mode=str(common["sizing_mode"]),
-        risk_per_trade_pct=float(common["risk_per_trade_pct"]),
-        max_contracts=common["max_contracts"],
-        max_margin_fraction=common["max_margin_fraction"],
-        commission_per_contract=float(common["commission_per_contract"]),
-        slippage_ticks=float(common["slippage_ticks"]),
-        ranking_policy_id=str(common["ranking_policy_id"]),
-        ranking_metric_order=tuple(str(item) for item in common["ranking_metric_order"]),
-        require_out_of_sample_pass=bool(common["require_out_of_sample_pass"]),
-        min_trade_count=int(common["min_trade_count"]),
-        min_trade_count_per_fold=int(common["min_trade_count_per_fold"]),
-        min_fold_count=int(common["min_fold_count"]),
-        max_drawdown_cap=float(common["max_drawdown_cap"]),
-        min_positive_fold_ratio=float(common["min_positive_fold_ratio"]),
-        stress_slippage_bps=float(common["stress_slippage_bps"]),
-        min_parameter_stability=float(common["min_parameter_stability"]),
-        min_slippage_score=float(common["min_slippage_score"]),
-        selection_policy=str(common["selection_policy"]),
-        max_candidates_per_partition=int(common["max_candidates_per_partition"]),
-        min_robust_score=float(common["min_robust_score"]),
-        decision_lag_bars_max=int(common["decision_lag_bars_max"]),
         reuse_existing_materialization=reuse_existing_materialization,
     )
     return research_config
@@ -1012,6 +903,21 @@ def _scheduled_research_data_prep_campaign_config(
     dataset_version: str,
     continuous_front_policy: Mapping[str, object],
 ) -> dict[str, object]:
+    # Only the shared v1 preparation request needs strategy defaults at dispatch.
+    from trading_advisor_3000.product_plane.research.backtests import (
+        DEFAULT_RANKING_MAX_DRAWDOWN_CAP,
+        DEFAULT_RANKING_METRIC_ORDER,
+        DEFAULT_RANKING_MIN_FOLD_COUNT,
+        DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
+        DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
+        DEFAULT_RANKING_MIN_SLIPPAGE_SCORE,
+        DEFAULT_RANKING_MIN_TRADE_COUNT,
+        DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
+        DEFAULT_RANKING_POLICY_ID,
+        DEFAULT_RANKING_STRESS_SLIPPAGE_BPS,
+        SIZING_MODE_RISK_PER_TRADE,
+    )
+
     timeframes = _split_env_csv(
         os.environ.get(RESEARCH_DATA_PREP_TIMEFRAMES_ENV, ""),
         default=DEFAULT_RESEARCH_DATA_PREP_TIMEFRAMES,
@@ -1102,24 +1008,6 @@ def _config_value(config: dict[str, object], key: str, default: object | None = 
     if value is None:
         raise KeyError(f"missing research config value: {key}")
     return value
-
-
-def _config_optional_positive_int(config: dict[str, object], key: str) -> int | None:
-    value = config.get(key)
-    if value is None or str(value).strip() == "":
-        return None
-    normalized = int(value)
-    return normalized if normalized > 0 else None
-
-
-def _config_optional_positive_float(
-    config: dict[str, object], key: str, default: float | None = None
-) -> float | None:
-    value = config.get(key, default)
-    if value is None or str(value).strip() == "":
-        return None
-    normalized = float(value)
-    return normalized if normalized > 0.0 else None
 
 
 def _config_string_sequence(config: dict[str, object], key: str) -> tuple[str, ...]:
@@ -1398,31 +1286,6 @@ def _materialized_output_dir(config: dict[str, object]) -> Path:
 
 def _results_output_dir(config: dict[str, object]) -> Path:
     return Path(str(_config_value(config, "results_output_dir"))).resolve()
-
-
-def _require_materialization_lock(
-    *,
-    materialized_output_dir: Path,
-    materialization_key: str = "",
-) -> None:
-    lock = _research_campaigns()._read_materialization_lock(  # type: ignore[attr-defined]
-        materialized_output_dir
-    )
-    lock_path = materialized_output_dir / _research_campaigns().MATERIALIZATION_LOCK_FILENAME
-    if lock is None:
-        raise RuntimeError(
-            f"missing materialization.lock.json for reusable research data prep: "
-            f"{lock_path.as_posix()}"
-        )
-    expected_key = materialization_key.strip()
-    if not expected_key:
-        return
-    actual_key = str(lock.get("materialization_key", ""))
-    if actual_key != expected_key:
-        raise RuntimeError(
-            "materialization.lock.json materialization_key mismatch: "
-            f"expected={expected_key}; actual={actual_key or '<missing>'}"
-        )
 
 
 def _require_existing_data_prep(
@@ -1754,147 +1617,6 @@ def _existing_research_dataset_context(config: dict[str, object]) -> dict[str, o
             materialized_output_dir=materialized_output_dir,
             results_output_dir=results_output_dir,
         ),
-    }
-
-
-def _optimizer_policy_from_research_config(config: Mapping[str, object]) -> dict[str, object]:
-    strategy_space_config = config.get("strategy_space", {})
-    if isinstance(strategy_space_config, Mapping):
-        return dict(strategy_space_config.get("optimizer", {"engine": "grid"}))
-    return {"engine": "grid"}
-
-
-def _existing_research_backtest_context(config: dict[str, object]) -> dict[str, object]:
-    materialized_output_dir = _materialized_output_dir(config)
-    dataset_version = str(_config_value(config, "dataset_version"))
-    indicator_set_version = str(_config_value(config, "indicator_set_version", "indicators-v1"))
-    derived_indicator_set_version = str(
-        _config_value(
-            config,
-            "derived_indicator_set_version",
-            DEFAULT_DERIVED_INDICATOR_SET_VERSION,
-        )
-    )
-    series_mode = str(_config_value(config, "series_mode", "contract"))
-    contour_id = "pit_active_front" if series_mode == "continuous_front" else "native_tradable"
-    timeframes = _config_string_sequence(config, "timeframes")
-    dataset_instrument_ids = _config_string_sequence(config, "dataset_instrument_ids")
-    if _reuse_existing_materialization(config):
-        _require_materialization_lock(
-            materialized_output_dir=materialized_output_dir,
-            materialization_key=str(config.get("materialization_key") or ""),
-        )
-    _require_existing_data_prep(
-        materialized_output_dir=materialized_output_dir,
-        dataset_version=dataset_version,
-        contour_id=contour_id,
-        indicator_set_version=indicator_set_version,
-        derived_indicator_set_version=derived_indicator_set_version,
-        timeframes=timeframes,
-        dataset_instrument_ids=dataset_instrument_ids,
-    )
-    research_datasets = _existing_research_dataset_context(config)
-    registry_root = Path(str(research_datasets["registry_root"])).resolve()
-    _validate_strategy_seed_inventory(registry_root=registry_root)
-    validation_plan = dict(_config_value(config, "validation_plan", {}))
-    return {
-        **research_datasets,
-        "validation_plan": validation_plan,
-        "backtest_request": {
-            "strategy_space_id": str(_config_value(config, "strategy_space_id")),
-            "search_specs": [dict(item) for item in _config_value(config, "search_specs", [])],
-            "combination_count": int(_config_value(config, "combination_count", 1)),
-            "param_batch_size": int(_config_value(config, "param_batch_size", 25)),
-            "series_batch_size": int(_config_value(config, "series_batch_size", 4)),
-            "timeframe": str(
-                _config_value(
-                    config,
-                    "backtest_timeframe",
-                    str(_config_value(config, "base_timeframe", "15m")),
-                )
-            ),
-            "contract_ids": tuple(
-                str(item) for item in _config_value(config, "backtest_contract_ids", [])
-            ),
-            "instrument_ids": tuple(
-                str(item) for item in _config_value(config, "backtest_instrument_ids", [])
-            ),
-            "optimizer_policy": _optimizer_policy_from_research_config(config),
-        },
-        "engine_config": {
-            "fees_bps": float(_config_value(config, "fees_bps", 0.0)),
-            "slippage_bps": float(_config_value(config, "slippage_bps", 0.0)),
-            "allow_short": bool(_config_value(config, "allow_short", True)),
-            "window_count": int(_config_value(config, "window_count", 1)),
-            "sizing_mode": str(_config_value(config, "sizing_mode", SIZING_MODE_RISK_PER_TRADE)),
-            "risk_per_trade_pct": float(_config_value(config, "risk_per_trade_pct", 0.01)),
-            "max_contracts": _config_optional_positive_int(config, "max_contracts"),
-            "max_margin_fraction": _config_optional_positive_float(
-                config, "max_margin_fraction", 1.0
-            ),
-            "commission_per_contract": float(_config_value(config, "commission_per_contract", 0.0)),
-            "slippage_ticks": float(_config_value(config, "slippage_ticks", 0.0)),
-        },
-        "ranking_policy": {
-            "policy_id": str(_config_value(config, "ranking_policy_id", DEFAULT_RANKING_POLICY_ID)),
-            "metric_order": tuple(
-                str(item)
-                for item in _config_value(
-                    config,
-                    "ranking_metric_order",
-                    DEFAULT_RANKING_METRIC_ORDER,
-                )
-            ),
-            "require_out_of_sample_pass": bool(
-                _config_value(config, "require_out_of_sample_pass", True)
-            ),
-            "min_trade_count": int(
-                _config_value(config, "min_trade_count", DEFAULT_RANKING_MIN_TRADE_COUNT)
-            ),
-            "min_trade_count_per_fold": int(
-                _config_value(
-                    config,
-                    "min_trade_count_per_fold",
-                    DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
-                )
-            ),
-            "min_fold_count": int(
-                _config_value(config, "min_fold_count", DEFAULT_RANKING_MIN_FOLD_COUNT)
-            ),
-            "max_drawdown_cap": float(
-                _config_value(config, "max_drawdown_cap", DEFAULT_RANKING_MAX_DRAWDOWN_CAP)
-            ),
-            "min_positive_fold_ratio": float(
-                _config_value(
-                    config,
-                    "min_positive_fold_ratio",
-                    DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
-                )
-            ),
-            "stress_slippage_bps": float(
-                _config_value(config, "stress_slippage_bps", DEFAULT_RANKING_STRESS_SLIPPAGE_BPS)
-            ),
-            "min_parameter_stability": float(
-                _config_value(
-                    config,
-                    "min_parameter_stability",
-                    DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
-                )
-            ),
-            "min_slippage_score": float(
-                _config_value(config, "min_slippage_score", DEFAULT_RANKING_MIN_SLIPPAGE_SCORE)
-            ),
-        },
-        "projection_request": {
-            "selection_policy": str(
-                _config_value(config, "selection_policy", "top_robust_per_series")
-            ),
-            "max_candidates_per_partition": int(
-                _config_value(config, "max_candidates_per_partition", 1)
-            ),
-            "min_robust_score": float(_config_value(config, "min_robust_score", 0.55)),
-            "decision_lag_bars_max": int(_config_value(config, "decision_lag_bars_max", 1)),
-        },
     }
 
 
@@ -2632,145 +2354,6 @@ def continuous_front_indicator_run_manifest(
         continuous_front_indicator_acceptance_report,
         "continuous_front_indicator_run_manifest",
     )
-
-
-def _validate_strategy_seed_inventory(*, registry_root: Path) -> None:
-    paths = {
-        "research_strategy_families": registry_root / "research_strategy_families.delta",
-        "research_strategy_templates": registry_root / "research_strategy_templates.delta",
-        "research_strategy_template_modules": registry_root
-        / "research_strategy_template_modules.delta",
-    }
-    for table_name, table_path in paths.items():
-        if not has_delta_log(table_path):
-            raise RuntimeError(
-                f"missing strategy registry table: {table_name} at {table_path.as_posix()}"
-            )
-
-    family_rows = read_delta_table_rows(paths["research_strategy_families"])
-    template_rows = read_delta_table_rows(paths["research_strategy_templates"])
-    module_rows = read_delta_table_rows(paths["research_strategy_template_modules"])
-
-    expected_adapter_keys = {
-        adapter.family_manifest.family_key for adapter in phase_stg02_family_adapters()
-    }
-    actual_adapter_keys = {str(row.get("family_key", "")).strip() for row in family_rows}
-    if actual_adapter_keys != expected_adapter_keys:
-        raise RuntimeError(
-            "strategy adapter inventory mismatch on supported route: "
-            f"expected={sorted(expected_adapter_keys)}, actual={sorted(actual_adapter_keys)}"
-        )
-    if len(template_rows) < len(expected_adapter_keys):
-        raise RuntimeError(
-            "strategy template registry missing required rows: "
-            f"expected_at_least={len(expected_adapter_keys)}, actual={len(template_rows)}"
-        )
-    if len(module_rows) < len(expected_adapter_keys):
-        raise RuntimeError(
-            "strategy template-module registry missing required rows: "
-            f"expected_at_least={len(expected_adapter_keys)}, actual={len(module_rows)}"
-        )
-
-
-RANKING_BACKTEST_RUN_COLUMNS = [
-    "backtest_run_id",
-    "campaign_run_id",
-    "strategy_instance_id",
-    "strategy_template_id",
-    "family_id",
-    "family_key",
-    "strategy_version_label",
-    "indicator_set_version",
-    "derived_indicator_set_version",
-    "contract_id",
-    "instrument_id",
-    "timeframe",
-    "params_hash",
-    "parameter_values_json",
-]
-RANKING_STAT_COLUMNS = [
-    "backtest_run_id",
-    "campaign_run_id",
-    "strategy_instance_id",
-    "strategy_template_id",
-    "family_id",
-    "family_key",
-    "strategy_version_label",
-    "dataset_version",
-    "contract_id",
-    "instrument_id",
-    "timeframe",
-    "window_id",
-    "params_hash",
-    "total_return",
-    "annualized_return",
-    "sharpe",
-    "sortino",
-    "calmar",
-    "max_drawdown",
-    "profit_factor",
-    "win_rate",
-    "avg_trade",
-    "turnover",
-    "trade_count",
-]
-RANKING_TRADE_COLUMNS = [
-    "backtest_run_id",
-    "campaign_run_id",
-    "contract_id",
-    "instrument_id",
-    "timeframe",
-    "window_id",
-    "entry_price",
-    "exit_price",
-    "qty",
-    "gross_pnl",
-    "net_pnl",
-    "commission",
-]
-
-
-def _backtest_result_table_path(
-    research_backtest_batches: dict[str, object], table_name: str
-) -> Path:
-    output_paths = research_backtest_batches.get("output_paths", {})
-    if not isinstance(output_paths, Mapping):
-        output_paths = {}
-    raw_path = output_paths.get(table_name)
-    if raw_path is None:
-        results_output_dir = Path(str(research_backtest_batches["results_output_dir"]))
-        raw_path = (results_output_dir / f"{table_name}.delta").as_posix()
-    return Path(str(raw_path))
-
-
-def _backtest_result_table_manifest(
-    research_backtest_batches: dict[str, object], table_name: str
-) -> dict[str, object]:
-    table_path = _backtest_result_table_path(research_backtest_batches, table_name)
-    row_counts = research_backtest_batches.get("row_counts", {})
-    if not isinstance(row_counts, Mapping):
-        row_counts = {}
-    return {
-        "table_name": table_name,
-        "table_path": table_path.as_posix(),
-        "row_count": int(row_counts.get(table_name, 0) or 0),
-        "has_delta_log": has_delta_log(table_path),
-    }
-
-
-def _backtest_result_rows(
-    research_backtest_batches: dict[str, object],
-    table_name: str,
-    *,
-    columns: Sequence[str] | None = None,
-) -> list[dict[str, object]]:
-    table_path = _backtest_result_table_path(research_backtest_batches, table_name)
-    if not has_delta_log(table_path):
-        return []
-    if columns is not None:
-        frame = read_delta_table_frame(table_path, columns=list(columns))
-        return [{str(key): item for key, item in row.items()} for row in frame.to_dict("records")]
-    return read_delta_table_rows(table_path)
 
 
 def _row_count_for_campaign_table(
@@ -3639,8 +3222,6 @@ def build_research_data_prep_run_config(
             continuous_front_indicator_sidecar_materialization_mode
         ),
         code_version=code_version,
-        strategy_space_id="",
-        combination_count=0,
     )
     research_config["data_snapshot_enabled"] = True
     research_config["refresh_scope_version"] = refresh_scope_version
@@ -3778,8 +3359,6 @@ def _build_moex_cf_catch_up_run_config(
         ),
         volume_profile_tick_size_by_instrument=_default_volume_profile_tick_size_by_instrument(),
         code_version="moex-cf-catch-up-after-baseline",
-        strategy_space_id="",
-        combination_count=0,
     )
     research_config["data_snapshot_enabled"] = bool(data_snapshot_manifest_path)
     research_config["refresh_scope_version"] = refresh_scope_version
@@ -4297,43 +3876,8 @@ def _research_run_config(
     continuous_front_indicator_qc_mode: str = "hot_path",
     continuous_front_indicator_sidecar_materialization_mode: str = "auto",
     code_version: str = "research-orchestration",
-    strategy_space: dict[str, object] | None = None,
-    strategy_space_id: str = "",
-    search_specs: Sequence[dict[str, object]] = (),
-    combination_count: int = 1,
-    param_batch_size: int = 25,
-    series_batch_size: int = 4,
-    backtest_timeframe: str = "",
-    backtest_contract_ids: Sequence[str] = (),
-    backtest_instrument_ids: Sequence[str] = (),
-    fees_bps: float = 0.0,
-    slippage_bps: float = 0.0,
-    allow_short: bool = True,
-    window_count: int = 1,
-    sizing_mode: str = SIZING_MODE_RISK_PER_TRADE,
-    risk_per_trade_pct: float = 0.01,
-    max_contracts: int | None = None,
-    max_margin_fraction: float | None = 1.0,
-    commission_per_contract: float = 0.0,
-    slippage_ticks: float = 0.0,
-    ranking_policy_id: str = DEFAULT_RANKING_POLICY_ID,
-    ranking_metric_order: Sequence[str] = DEFAULT_RANKING_METRIC_ORDER,
-    require_out_of_sample_pass: bool = True,
-    min_trade_count: int = DEFAULT_RANKING_MIN_TRADE_COUNT,
-    min_trade_count_per_fold: int = DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
-    min_fold_count: int = DEFAULT_RANKING_MIN_FOLD_COUNT,
-    max_drawdown_cap: float = DEFAULT_RANKING_MAX_DRAWDOWN_CAP,
-    min_positive_fold_ratio: float = DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
-    stress_slippage_bps: float = DEFAULT_RANKING_STRESS_SLIPPAGE_BPS,
-    min_parameter_stability: float = DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
-    min_slippage_score: float = DEFAULT_RANKING_MIN_SLIPPAGE_SCORE,
-    selection_policy: str = "top_robust_per_series",
-    max_candidates_per_partition: int = 1,
-    min_robust_score: float = 0.55,
-    decision_lag_bars_max: int = 1,
     reuse_existing_materialization: bool = False,
 ) -> dict[str, object]:
-    resolved_strategy_space = dict(strategy_space or _default_strategy_space())
     resolved_timeframes = [str(item) for item in timeframes]
     resolved_volume_profile_raw_1m_table_path = _resolve_volume_profile_raw_1m_table_path(
         volume_profile_raw_1m_table_path
@@ -4389,40 +3933,6 @@ def _research_run_config(
             continuous_front_indicator_sidecar_materialization_mode
         ),
         "code_version": code_version,
-        "strategy_space": resolved_strategy_space,
-        "strategy_space_id": strategy_space_id,
-        "search_specs": [dict(item) for item in search_specs],
-        "combination_count": combination_count,
-        "param_batch_size": param_batch_size,
-        "series_batch_size": series_batch_size,
-        "backtest_timeframe": backtest_timeframe,
-        "backtest_contract_ids": [str(item) for item in backtest_contract_ids],
-        "backtest_instrument_ids": [str(item) for item in backtest_instrument_ids],
-        "fees_bps": fees_bps,
-        "slippage_bps": slippage_bps,
-        "allow_short": allow_short,
-        "window_count": window_count,
-        "sizing_mode": sizing_mode,
-        "risk_per_trade_pct": risk_per_trade_pct,
-        "max_contracts": int(max_contracts or 0),
-        "max_margin_fraction": float(max_margin_fraction or 0.0),
-        "commission_per_contract": commission_per_contract,
-        "slippage_ticks": slippage_ticks,
-        "ranking_policy_id": ranking_policy_id,
-        "ranking_metric_order": [str(item) for item in ranking_metric_order],
-        "require_out_of_sample_pass": require_out_of_sample_pass,
-        "min_trade_count": min_trade_count,
-        "min_trade_count_per_fold": min_trade_count_per_fold,
-        "min_fold_count": min_fold_count,
-        "max_drawdown_cap": max_drawdown_cap,
-        "min_positive_fold_ratio": min_positive_fold_ratio,
-        "stress_slippage_bps": stress_slippage_bps,
-        "min_parameter_stability": min_parameter_stability,
-        "min_slippage_score": min_slippage_score,
-        "selection_policy": selection_policy,
-        "max_candidates_per_partition": max_candidates_per_partition,
-        "min_robust_score": min_robust_score,
-        "decision_lag_bars_max": decision_lag_bars_max,
     }
 
 

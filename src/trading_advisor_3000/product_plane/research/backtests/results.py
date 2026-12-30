@@ -2,9 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
-
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import write_delta_table_rows
 
 from .money import current_money_model_version, require_margin_dataset
 
@@ -44,7 +41,7 @@ class BacktestRunArtifact:
 def backtest_store_contract() -> dict[str, dict[str, object]]:
     return {
         "research_strategy_search_specs": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "search_spec_version"],
             "columns": {
                 "search_spec_id": "string",
@@ -74,7 +71,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_vbt_search_runs": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "clock_profile"],
             "columns": {
                 "search_run_id": "string",
@@ -105,7 +102,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_optimizer_studies": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "optimizer_engine"],
             "columns": {
                 "optimizer_study_id": "string",
@@ -131,7 +128,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_optimizer_trials": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["optimizer_study_id", "trial_kind"],
             "columns": {
                 "optimizer_trial_id": "string",
@@ -151,7 +148,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_optimizer_selections": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "selection_role"],
             "columns": {
                 "optimizer_selection_id": "string",
@@ -173,7 +170,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_validation_folds": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["validation_scheme", "fold_role"],
             "columns": {
                 "validation_split_id": "string",
@@ -197,7 +194,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_vbt_param_results": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "clock_profile"],
             "columns": {
                 "search_run_id": "string",
@@ -240,7 +237,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_vbt_param_gate_events": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["gate_name", "passed"],
             "columns": {
                 "search_run_id": "string",
@@ -254,7 +251,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_vbt_ephemeral_indicator_cache": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "provider"],
             "columns": {
                 "cache_id": "string",
@@ -280,7 +277,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_strategy_promotion_events": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "promotion_stage"],
             "columns": {
                 "promotion_id": "string",
@@ -298,7 +295,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_backtest_batches": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["dataset_version", "strategy_space_id"],
             "columns": {
                 "backtest_batch_id": "string",
@@ -326,7 +323,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_backtest_runs": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "timeframe"],
             "columns": {
                 "backtest_run_id": "string",
@@ -373,7 +370,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_strategy_stats": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "timeframe"],
             "columns": {
                 "backtest_run_id": "string",
@@ -425,7 +422,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_trade_records": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["instrument_id", "timeframe"],
             "columns": {
                 "backtest_run_id": "string",
@@ -491,7 +488,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_order_records": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["instrument_id", "timeframe"],
             "columns": {
                 "backtest_run_id": "string",
@@ -529,7 +526,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_drawdown_records": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "timeframe"],
             "columns": {
                 "backtest_run_id": "string",
@@ -554,7 +551,7 @@ def backtest_store_contract() -> dict[str, dict[str, object]]:
 def results_store_contract() -> dict[str, dict[str, object]]:
     return {
         "research_strategy_rankings": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "timeframe"],
             "columns": {
                 "ranking_id": "string",
@@ -600,7 +597,7 @@ def results_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_signal_candidates": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["instrument_id", "timeframe"],
             "columns": {
                 "candidate_id": "string",
@@ -629,7 +626,7 @@ def results_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_strategy_evaluation_profiles": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["family_key", "verdict"],
             "columns": {
                 "evaluation_profile_id": "string",
@@ -662,7 +659,7 @@ def results_store_contract() -> dict[str, dict[str, object]]:
             },
         },
         "research_run_findings": {
-            "format": "delta",
+            "format": "duckdb",
             "partition_by": ["campaign_run_id", "finding_type"],
             "columns": {
                 "finding_id": "string",
@@ -677,199 +674,3 @@ def results_store_contract() -> dict[str, dict[str, object]]:
             },
         },
     }
-
-
-def write_backtest_artifacts(
-    *,
-    output_dir: Path,
-    batch_rows: list[dict[str, object]],
-    run_rows: list[dict[str, object]],
-    stat_rows: list[dict[str, object]],
-    trade_rows: list[dict[str, object]],
-    search_spec_rows: list[dict[str, object]] | None = None,
-    search_run_rows: list[dict[str, object]] | None = None,
-    optimizer_study_rows: list[dict[str, object]] | None = None,
-    optimizer_trial_rows: list[dict[str, object]] | None = None,
-    optimizer_selection_rows: list[dict[str, object]] | None = None,
-    validation_fold_rows: list[dict[str, object]] | None = None,
-    param_result_rows: list[dict[str, object]] | None = None,
-    gate_event_rows: list[dict[str, object]] | None = None,
-    ephemeral_indicator_rows: list[dict[str, object]] | None = None,
-    promotion_event_rows: list[dict[str, object]] | None = None,
-    order_rows: list[dict[str, object]] | None = None,
-    drawdown_rows: list[dict[str, object]] | None = None,
-) -> dict[str, str]:
-    contract = backtest_store_contract()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    search_specs_path = output_dir / "research_strategy_search_specs.delta"
-    search_runs_path = output_dir / "research_vbt_search_runs.delta"
-    optimizer_studies_path = output_dir / "research_optimizer_studies.delta"
-    optimizer_trials_path = output_dir / "research_optimizer_trials.delta"
-    optimizer_selections_path = output_dir / "research_optimizer_selections.delta"
-    validation_folds_path = output_dir / "research_validation_folds.delta"
-    param_results_path = output_dir / "research_vbt_param_results.delta"
-    gate_events_path = output_dir / "research_vbt_param_gate_events.delta"
-    ephemeral_path = output_dir / "research_vbt_ephemeral_indicator_cache.delta"
-    promotion_path = output_dir / "research_strategy_promotion_events.delta"
-    batch_path = output_dir / "research_backtest_batches.delta"
-    run_path = output_dir / "research_backtest_runs.delta"
-    stats_path = output_dir / "research_strategy_stats.delta"
-    trades_path = output_dir / "research_trade_records.delta"
-    orders_path = output_dir / "research_order_records.delta"
-    drawdowns_path = output_dir / "research_drawdown_records.delta"
-    search_spec_rows = search_spec_rows or []
-    search_run_rows = search_run_rows or []
-    optimizer_study_rows = optimizer_study_rows or []
-    optimizer_trial_rows = optimizer_trial_rows or []
-    optimizer_selection_rows = optimizer_selection_rows or []
-    validation_fold_rows = validation_fold_rows or []
-    param_result_rows = param_result_rows or []
-    gate_event_rows = gate_event_rows or []
-    ephemeral_indicator_rows = ephemeral_indicator_rows or []
-    promotion_event_rows = promotion_event_rows or []
-    order_rows = order_rows or []
-    drawdown_rows = drawdown_rows or []
-
-    write_delta_table_rows(
-        table_path=search_specs_path,
-        rows=search_spec_rows,
-        columns=contract["research_strategy_search_specs"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=search_runs_path,
-        rows=search_run_rows,
-        columns=contract["research_vbt_search_runs"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=optimizer_studies_path,
-        rows=optimizer_study_rows,
-        columns=contract["research_optimizer_studies"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=optimizer_trials_path,
-        rows=optimizer_trial_rows,
-        columns=contract["research_optimizer_trials"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=optimizer_selections_path,
-        rows=optimizer_selection_rows,
-        columns=contract["research_optimizer_selections"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=validation_folds_path,
-        rows=validation_fold_rows,
-        columns=contract["research_validation_folds"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=param_results_path,
-        rows=param_result_rows,
-        columns=contract["research_vbt_param_results"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=gate_events_path,
-        rows=gate_event_rows,
-        columns=contract["research_vbt_param_gate_events"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=ephemeral_path,
-        rows=ephemeral_indicator_rows,
-        columns=contract["research_vbt_ephemeral_indicator_cache"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=promotion_path,
-        rows=promotion_event_rows,
-        columns=contract["research_strategy_promotion_events"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=batch_path,
-        rows=batch_rows,
-        columns=contract["research_backtest_batches"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=run_path, rows=run_rows, columns=contract["research_backtest_runs"]["columns"]
-    )
-    write_delta_table_rows(
-        table_path=stats_path,
-        rows=stat_rows,
-        columns=contract["research_strategy_stats"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=trades_path,
-        rows=trade_rows,
-        columns=contract["research_trade_records"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=orders_path,
-        rows=order_rows,
-        columns=contract["research_order_records"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=drawdowns_path,
-        rows=drawdown_rows,
-        columns=contract["research_drawdown_records"]["columns"],
-    )
-    return {
-        "research_strategy_search_specs": search_specs_path.as_posix(),
-        "research_vbt_search_runs": search_runs_path.as_posix(),
-        "research_optimizer_studies": optimizer_studies_path.as_posix(),
-        "research_optimizer_trials": optimizer_trials_path.as_posix(),
-        "research_optimizer_selections": optimizer_selections_path.as_posix(),
-        "research_validation_folds": validation_folds_path.as_posix(),
-        "research_vbt_param_results": param_results_path.as_posix(),
-        "research_vbt_param_gate_events": gate_events_path.as_posix(),
-        "research_vbt_ephemeral_indicator_cache": ephemeral_path.as_posix(),
-        "research_strategy_promotion_events": promotion_path.as_posix(),
-        "research_backtest_batches": batch_path.as_posix(),
-        "research_backtest_runs": run_path.as_posix(),
-        "research_strategy_stats": stats_path.as_posix(),
-        "research_trade_records": trades_path.as_posix(),
-        "research_order_records": orders_path.as_posix(),
-        "research_drawdown_records": drawdowns_path.as_posix(),
-    }
-
-
-def write_stage6_artifacts(
-    *,
-    output_dir: Path,
-    ranking_rows: list[dict[str, object]],
-    candidate_rows: list[dict[str, object]] | None = None,
-    evaluation_profile_rows: list[dict[str, object]] | None = None,
-    finding_rows: list[dict[str, object]] | None = None,
-) -> dict[str, str]:
-    contract = results_store_contract()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    ranking_path = output_dir / "research_strategy_rankings.delta"
-    write_delta_table_rows(
-        table_path=ranking_path,
-        rows=ranking_rows,
-        columns=contract["research_strategy_rankings"]["columns"],
-    )
-
-    output_paths = {
-        "research_strategy_rankings": ranking_path.as_posix(),
-    }
-    if candidate_rows is not None:
-        candidates_path = output_dir / "research_signal_candidates.delta"
-        write_delta_table_rows(
-            table_path=candidates_path,
-            rows=candidate_rows,
-            columns=contract["research_signal_candidates"]["columns"],
-        )
-        output_paths["research_signal_candidates"] = candidates_path.as_posix()
-    if evaluation_profile_rows is not None:
-        evaluation_path = output_dir / "research_strategy_evaluation_profiles.delta"
-        write_delta_table_rows(
-            table_path=evaluation_path,
-            rows=evaluation_profile_rows,
-            columns=contract["research_strategy_evaluation_profiles"]["columns"],
-        )
-        output_paths["research_strategy_evaluation_profiles"] = evaluation_path.as_posix()
-    if finding_rows is not None:
-        findings_path = output_dir / "research_run_findings.delta"
-        write_delta_table_rows(
-            table_path=findings_path,
-            rows=finding_rows,
-            columns=contract["research_run_findings"]["columns"],
-        )
-        output_paths["research_run_findings"] = findings_path.as_posix()
-    return output_paths
