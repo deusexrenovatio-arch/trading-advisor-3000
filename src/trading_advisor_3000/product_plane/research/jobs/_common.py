@@ -12,10 +12,6 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     delta_table_columns,
     has_delta_log,
 )
-from trading_advisor_3000.product_plane.research.backtests import (
-    backtest_store_contract,
-    results_store_contract,
-)
 from trading_advisor_3000.product_plane.research.continuous_front import (
     continuous_front_store_contract,
 )
@@ -27,9 +23,6 @@ from trading_advisor_3000.product_plane.research.derived_indicators import (
     research_derived_indicator_store_contract,
 )
 from trading_advisor_3000.product_plane.research.indicators import indicator_store_contract
-from trading_advisor_3000.product_plane.research.registry_store import (
-    research_registry_store_contract,
-)
 
 
 def jsonable(value: Any) -> Any:
@@ -81,21 +74,11 @@ def print_summary(report: dict[str, Any]) -> None:
 
 def research_contract_manifest() -> dict[str, dict[str, object]]:
     manifest = {
-        **{
-            table_name: research_registry_store_contract()[table_name]
-            for table_name in (
-                "research_strategy_families",
-                "research_strategy_templates",
-                "research_strategy_template_modules",
-            )
-        },
         **continuous_front_store_contract(),
         **continuous_front_indicator_store_contract(),
         **research_dataset_store_contract(),
         **indicator_store_contract(),
         **research_derived_indicator_store_contract(),
-        **backtest_store_contract(),
-        **results_store_contract(),
     }
     # Manifest-only storage metadata for the accepted published families.
     # CF bars/input are flat; their business contracts remain unchanged.

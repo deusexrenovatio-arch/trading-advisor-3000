@@ -4,19 +4,10 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
-    read_delta_table_rows,
-    write_delta_table_rows,
-)
-
 from .adapter_contracts import StrategyFamilyAdapter
 from .families import phase_stg02_family_adapters
 from .manifests import build_strategy_family_id, build_strategy_template_identity
-from .storage import (
-    build_strategy_template_rows,
-    materialize_strategy_template_manifest,
-    phase_stg01_strategy_store_contract,
-)
+from .storage import build_strategy_template_rows, publish_strategy_seed
 
 REQUIRED_STG02_ADAPTER_KEYS = (
     "ma_cross",
@@ -125,48 +116,6 @@ def build_strategy_tables(
     return tables
 
 
-def _find_template_row(
-    *,
-    template_rows: list[dict[str, object]],
-    strategy_template_id: str,
-) -> dict[str, object]:
-    matching_rows = [
-        row
-        for row in template_rows
-        if str(row.get("strategy_template_id", "")) == strategy_template_id
-    ]
-    if not matching_rows:
-        raise KeyError(f"template row not found for strategy_template_id={strategy_template_id}")
-    return matching_rows[0]
-
-
-def _retain_stg02_strategy_rows(
-    *,
-    registry_root: Path,
-    supported_family_keys: set[str],
-) -> dict[str, int]:
-    contract = phase_stg01_strategy_store_contract()
-    retained_counts: dict[str, int] = {}
-    for table_name in (
-        "research_strategy_families",
-        "research_strategy_templates",
-        "research_strategy_template_modules",
-    ):
-        table_path = registry_root / f"{table_name}.delta"
-        rows = read_delta_table_rows(table_path)
-        retained_rows = [
-            row for row in rows if str(row.get("family_key", "")).strip() in supported_family_keys
-        ]
-        if len(retained_rows) != len(rows):
-            write_delta_table_rows(
-                table_path=table_path,
-                rows=retained_rows,
-                columns=contract[table_name]["columns"],
-            )
-        retained_counts[table_name] = len(retained_rows)
-    return retained_counts
-
-
 def materialize_strategy_template_seed_registry(
     *,
     registry_root: Path,
@@ -175,94 +124,30 @@ def materialize_strategy_template_seed_registry(
 ) -> dict[str, object]:
     inventory = _required_adapter_inventory(adapters)
     mappings = compile_strategy_template_mappings(adapters=inventory)
-    materialized_rows: list[dict[str, object]] = []
-
-    for adapter, mapping in zip(inventory, mappings, strict=True):
-        result = materialize_strategy_template_manifest(
-            registry_root=registry_root,
-            family_manifest=adapter.family_manifest,
-            template_manifest=adapter.template_manifest,
-            created_at=created_at,
-        )
-        if str(result["strategy_template_id"]) != mapping.strategy_template_id:
-            raise RuntimeError(
-                "compiler bridge wrote unexpected strategy_template_id "
-                f"for adapter={adapter.adapter_key}"
-            )
-        if str(result["template_manifest_hash"]) != mapping.template_manifest_hash:
-            raise RuntimeError(
-                "compiler bridge wrote unexpected template_manifest_hash "
-                f"for adapter={adapter.adapter_key}"
-            )
-        materialized_rows.append(
-            {
-                **mapping.to_dict(),
-                "delta_rows": {
-                    "research_strategy_families": str(
-                        result["output_paths"]["research_strategy_families"]
-                    ),
-                    "research_strategy_templates": str(
-                        result["output_paths"]["research_strategy_templates"]
-                    ),
-                    "research_strategy_template_modules": str(
-                        result["output_paths"]["research_strategy_template_modules"]
-                    ),
-                },
-            }
-        )
-
-    contract = phase_stg01_strategy_store_contract()
-    families_table = registry_root / "research_strategy_families.delta"
-    templates_table = registry_root / "research_strategy_templates.delta"
-    template_modules_table = registry_root / "research_strategy_template_modules.delta"
-    supported_family_keys = {adapter.family_manifest.family_key for adapter in inventory}
-    retained_counts = _retain_stg02_strategy_rows(
-        registry_root=registry_root,
-        supported_family_keys=supported_family_keys,
-    )
-    family_rows = read_delta_table_rows(families_table)
-    template_rows = read_delta_table_rows(templates_table)
-    template_module_rows = read_delta_table_rows(template_modules_table)
-
-    seed_snapshot = []
-    for mapping in mappings:
-        template_row = _find_template_row(
-            template_rows=template_rows,
-            strategy_template_id=mapping.strategy_template_id,
-        )
-        seed_snapshot.append(
+    tables = build_strategy_tables(created_at=created_at, adapters=inventory)
+    database, counts = publish_strategy_seed(registry_root, tables)
+    return {
+        "schema_version": "stg02.strategy-template-seed-report.v2",
+        "proof_class": "integration",
+        "inventory": {
+            "required_adapter_keys": list(REQUIRED_STG02_ADAPTER_KEYS),
+            "adapter_count": len(inventory),
+        },
+        "seed_rows": [mapping.to_dict() for mapping in mappings],
+        "seed_snapshot": [
             {
                 "adapter_key": mapping.adapter_key,
                 "source_ref": mapping.source_ref,
                 "strategy_template_id": mapping.strategy_template_id,
                 "template_manifest_hash": mapping.template_manifest_hash,
                 "family_id": mapping.family_id,
-                "template_key": str(template_row["template_key"]),
-                "template_version": str(template_row["template_version"]),
+                "template_key": mapping.template_key,
+                "template_version": mapping.template_version,
             }
-        )
-
-    return {
-        "schema_version": "stg02.strategy-template-seed-report.v1",
-        "proof_class": "integration",
-        "inventory": {
-            "required_adapter_keys": list(REQUIRED_STG02_ADAPTER_KEYS),
-            "adapter_count": len(inventory),
-        },
-        "seed_rows": materialized_rows,
-        "seed_snapshot": seed_snapshot,
-        "delta_table_counts": {
-            "research_strategy_families": len(family_rows),
-            "research_strategy_templates": len(template_rows),
-            "research_strategy_template_modules": len(template_module_rows),
-        },
-        "retained_delta_table_counts": retained_counts,
-        "output_paths": {
-            "research_strategy_families": families_table.as_posix(),
-            "research_strategy_templates": templates_table.as_posix(),
-            "research_strategy_template_modules": template_modules_table.as_posix(),
-        },
-        "contract_tables": sorted(contract.keys()),
+            for mapping in mappings
+        ],
+        "table_counts": counts,
+        "database": database.as_posix(),
     }
 
 

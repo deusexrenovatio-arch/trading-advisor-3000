@@ -23,9 +23,6 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
     moex_economics_store_contract,
 )
-from trading_advisor_3000.product_plane.research.backtests.results import (
-    backtest_store_contract,
-)
 from trading_advisor_3000.product_plane.research.continuous_front import (
     continuous_front_store_contract,
 )
@@ -785,106 +782,6 @@ def test_existing_research_dataset_context_preserves_changed_windows(tmp_path, m
     assert context["dataset_instrument_ids"] == ("BR",)
     assert context["changed_windows"] == tuple(changed_windows)
     assert context["spark_master"] == "local[2]"
-
-
-def test_backtest_result_manifest_fanout_does_not_reload_large_delta_tables(
-    tmp_path, monkeypatch
-) -> None:
-    table_path = tmp_path / "research_order_records.delta"
-    (table_path / "_delta_log").mkdir(parents=True, exist_ok=True)
-    (table_path / "_delta_log" / "00000000000000000000.json").write_text("{}", encoding="utf-8")
-
-    def _forbidden_row_reload(*_: object, **__: object) -> None:
-        raise AssertionError("manifest fanout must not reload large Delta rows")
-
-    monkeypatch.setattr(research_assets, "read_delta_table_rows", _forbidden_row_reload)
-
-    manifest = research_assets._backtest_result_table_manifest(  # type: ignore[attr-defined]
-        {
-            "output_paths": {"research_order_records": table_path.as_posix()},
-            "row_counts": {"research_order_records": 885_565},
-            "results_output_dir": tmp_path.as_posix(),
-        },
-        "research_order_records",
-    )
-
-    assert manifest == {
-        "table_name": "research_order_records",
-        "table_path": table_path.as_posix(),
-        "row_count": 885_565,
-        "has_delta_log": True,
-    }
-
-
-def test_backtest_ranking_inputs_use_projected_delta_columns_without_row_reload(
-    tmp_path, monkeypatch
-) -> None:
-    table_path = tmp_path / "research_trade_records.delta"
-    write_delta_table_rows(
-        table_path=table_path,
-        columns=backtest_store_contract()["research_trade_records"]["columns"],
-        rows=[
-            {
-                "backtest_run_id": "RUN",
-                "campaign_run_id": "CRUN",
-                "strategy_instance_id": "SINST",
-                "strategy_template_id": "STPL",
-                "family_id": "SFAM",
-                "family_key": "trend_mtf_pullback_v1",
-                "contract_id": "BRQ2@MOEX",
-                "instrument_id": "FUT_BR",
-                "timeframe": "15m",
-                "window_id": "wf-01",
-                "param_hash": "PARAM",
-                "trade_id": "TRADE",
-                "side": "long",
-                "status": "closed",
-                "entry_ts": "2026-04-30T10:00:00Z",
-                "exit_ts": "2026-04-30T11:00:00Z",
-                "entry_price": 100.0,
-                "exit_price": 101.0,
-                "qty": 1.0,
-                "gross_pnl": 1.0,
-                "net_pnl": 0.8,
-                "commission": 0.1,
-                "slippage": 0.1,
-                "holding_bars": 4,
-                "stop_ref": 99.0,
-                "target_ref": 102.0,
-            }
-        ],
-    )
-
-    def _forbidden_row_reload(*_: object, **__: object) -> None:
-        raise AssertionError("ranking inputs must use projected Delta reads")
-
-    monkeypatch.setattr(research_assets, "read_delta_table_rows", _forbidden_row_reload)
-
-    rows = research_assets._backtest_result_rows(  # type: ignore[attr-defined]
-        {
-            "output_paths": {"research_trade_records": table_path.as_posix()},
-            "results_output_dir": tmp_path.as_posix(),
-        },
-        "research_trade_records",
-        columns=research_assets.RANKING_TRADE_COLUMNS,
-    )
-
-    assert rows == [
-        {
-            "backtest_run_id": "RUN",
-            "campaign_run_id": "CRUN",
-            "contract_id": "BRQ2@MOEX",
-            "instrument_id": "FUT_BR",
-            "timeframe": "15m",
-            "window_id": "wf-01",
-            "entry_price": 100.0,
-            "exit_price": 101.0,
-            "qty": 1.0,
-            "gross_pnl": 1.0,
-            "net_pnl": 0.8,
-            "commission": 0.1,
-        }
-    ]
 
 
 def test_data_prep_manifests_exclude_strategy_results(tmp_path: Path) -> None:

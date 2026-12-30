@@ -7,10 +7,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import duckdb
 import pytest
-from deltalake import DeltaTable
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_rows
 from trading_advisor_3000.product_plane.research.strategies import (
     StrategyFamilyManifest,
     StrategyInstanceManifest,
@@ -26,7 +25,6 @@ from trading_advisor_3000.product_plane.research.strategies.storage import (
     materialize_strategy_template_manifest,
     phase_stg01_strategy_store_contract,
 )
-
 
 ROOT = Path(__file__).resolve().parents[3]
 MANIFESTS_SOURCE = ROOT / "src/trading_advisor_3000/product_plane/research/strategies/manifests.py"
@@ -189,7 +187,8 @@ def _runtime_command(version: str) -> list[str]:
     )
     if probe.returncode != 0:
         raise RuntimeError(
-            f"python {version} runtime is required for STG-01 cross-runtime proof but is unavailable"
+            f"python {version} runtime is required for STG-01 cross-runtime proof "
+            "but is unavailable"
         )
     return [launcher, f"-{version}"]
 
@@ -249,8 +248,8 @@ def test_stg01_contract_declares_strategy_registry_tables() -> None:
         "research_strategy_instances",
         "research_strategy_instance_modules",
     }
-    assert contract["research_strategy_templates"]["partition_by"] == ["family_key", "signal_tf"]
-    assert contract["research_strategy_instances"]["partition_by"] == ["family_key", "signal_tf", "execution_mode"]
+    assert {spec["format"] for spec in contract.values()} == {"duckdb"}
+    assert all("partition_by" not in spec for spec in contract.values())
     assert contract["research_strategy_templates"]["columns"]["closed_bars_only"] == "bool"
     assert contract["research_strategy_template_modules"]["columns"]["enabled"] == "bool"
 
@@ -369,26 +368,32 @@ def test_strategy_registry_materialization_is_deduplicated_and_queryable(tmp_pat
     )
 
     assert first_template["strategy_template_id"] == second_template["strategy_template_id"]
-    template_rows = read_delta_table_rows(tmp_path / "research_strategy_templates.delta")
-    template_module_rows = read_delta_table_rows(tmp_path / "research_strategy_template_modules.delta")
-    assert len(template_rows) == 1
-    assert len(template_module_rows) == len(template.modules)
+    with duckdb.connect(first_template["database"], read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM research_strategy_templates").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM research_strategy_template_modules").fetchone()[
+            0
+        ] == len(template.modules)
 
     instance = _instance_manifest(
         strategy_template_id=str(first_template["strategy_template_id"]),
         family_id=str(first_template["family_id"]),
     )
-    first_instance = materialize_strategy_instance_manifest(registry_root=tmp_path, instance_manifest=instance)
-    second_instance = materialize_strategy_instance_manifest(registry_root=tmp_path, instance_manifest=instance)
+    first_instance = materialize_strategy_instance_manifest(
+        registry_root=tmp_path, instance_manifest=instance
+    )
+    second_instance = materialize_strategy_instance_manifest(
+        registry_root=tmp_path, instance_manifest=instance
+    )
 
     assert first_instance["strategy_instance_id"] == second_instance["strategy_instance_id"]
     assert str(first_instance["strategy_instance_id"]).startswith("sinst_")
     assert str(first_instance["manifest_hash"]).startswith("sha256:")
 
-    instance_rows = read_delta_table_rows(tmp_path / "research_strategy_instances.delta")
-    instance_module_rows = read_delta_table_rows(tmp_path / "research_strategy_instance_modules.delta")
-    assert len(instance_rows) == 1
-    assert len(instance_module_rows) == len(instance.resolved_modules)
+    with duckdb.connect(first_instance["database"], read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM research_strategy_instances").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM research_strategy_instance_modules").fetchone()[
+            0
+        ] == len(instance.resolved_modules)
 
     lookup = load_strategy_instance_graph(
         registry_root=tmp_path,
@@ -397,10 +402,13 @@ def test_strategy_registry_materialization_is_deduplicated_and_queryable(tmp_pat
     assert lookup["manifest_hash"] == first_instance["manifest_hash"]
     assert lookup["instance_manifest"]["template_id"] == first_template["strategy_template_id"]
     assert len(lookup["module_graph"]) == len(instance.resolved_modules)
-    assert {row["module_alias"] for row in lookup["module_graph"]} == {"htf_trend", "pullback_entry"}
+    assert {row["module_alias"] for row in lookup["module_graph"]} == {
+        "htf_trend",
+        "pullback_entry",
+    }
 
 
-def test_strategy_registry_persists_timestamp_columns_as_delta_timestamps(tmp_path: Path) -> None:
+def test_strategy_registry_persists_timestamp_columns_as_duckdb_timestamps(tmp_path: Path) -> None:
     family = _family_manifest()
     template = _template_manifest()
     template_result = materialize_strategy_template_manifest(
@@ -414,30 +422,19 @@ def test_strategy_registry_persists_timestamp_columns_as_delta_timestamps(tmp_pa
     )
     materialize_strategy_instance_manifest(registry_root=tmp_path, instance_manifest=instance)
 
-    contract = phase_stg01_strategy_store_contract()
-    table_names = (
-        "research_strategy_families",
-        "research_strategy_templates",
-        "research_strategy_template_modules",
-        "research_strategy_instances",
-        "research_strategy_instance_modules",
-    )
-    for table_name in table_names:
-        table_path = tmp_path / f"{table_name}.delta"
-        schema = DeltaTable(str(table_path)).to_pyarrow_table().schema
-        field_types = {field.name: str(field.type) for field in schema}
-        timestamp_columns = [
-            column_name
-            for column_name, type_name in contract[table_name]["columns"].items()
-            if type_name == "timestamp"
-        ]
-        for column_name in timestamp_columns:
-            assert column_name in field_types
-            assert field_types[column_name].startswith("timestamp")
-
-    template_rows = read_delta_table_rows(tmp_path / "research_strategy_templates.delta")
-    assert isinstance(template_rows[0]["created_at"], str)
-    assert isinstance(template_rows[0]["deprecated_at"], (str, type(None)))
+    with duckdb.connect(template_result["database"], read_only=True) as db:
+        timestamps = db.execute(
+            "SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE column_name IN ('created_at', 'deprecated_at')"
+        ).fetchall()
+        assert {table for table, _, _ in timestamps} == set(phase_stg01_strategy_store_contract())
+        assert len(timestamps) == 6
+        assert all(kind == "TIMESTAMP WITH TIME ZONE" for _, _, kind in timestamps)
+        created, deprecated = db.execute(
+            "SELECT created_at, deprecated_at FROM research_strategy_templates"
+        ).fetchone()
+        assert created.tzinfo is not None
+        assert deprecated is None
 
 
 def test_instance_identity_is_stable_for_reordered_numeric_payloads() -> None:
@@ -483,7 +480,9 @@ def test_instance_identity_is_stable_for_reordered_numeric_payloads() -> None:
         status="active",
     )
     variant_identity = build_strategy_instance_identity(variant)
-    raw_variant_canonical = json.dumps(variant.to_manifest_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    raw_variant_canonical = json.dumps(
+        variant.to_manifest_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
     assert variant_identity.manifest_hash == identity.manifest_hash
     assert variant_identity.strategy_instance_id == identity.strategy_instance_id
     assert raw_variant_canonical != identity.canonical_manifest_json

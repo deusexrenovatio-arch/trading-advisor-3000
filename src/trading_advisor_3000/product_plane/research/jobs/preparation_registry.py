@@ -1,3 +1,5 @@
+"""Metadata exclusively for the data-preparation job."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -5,9 +7,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import has_delta_log, read_delta_table_rows, write_delta_table_rows
+from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
+    has_delta_log,
+    read_delta_table_rows,
+    write_delta_table_rows,
+)
 from trading_advisor_3000.product_plane.research.strategies.manifests import canonical_manifest_json
-from trading_advisor_3000.product_plane.research.strategies.storage import phase_stg01_strategy_store_contract
 
 
 def utc_now_iso() -> str:
@@ -43,13 +48,12 @@ def research_registry_root(
     elif canonical_output_dir is not None:
         resolved_research_root = _research_root_from_canonical_output_dir(canonical_output_dir)
     else:
-        raise ValueError("research_registry_root requires canonical_output_dir, materialized_root, or research_root")
+        raise ValueError("provide canonical_output_dir, materialized_root, or research_root")
     return resolved_research_root / "registry" / "current"
 
 
 def research_registry_store_contract() -> dict[str, dict[str, object]]:
     return {
-        **phase_stg01_strategy_store_contract(),
         "research_campaigns": {
             "format": "delta",
             "partition_by": ["campaign_name"],
@@ -101,59 +105,6 @@ def research_registry_store_contract() -> dict[str, dict[str, object]]:
                 "created_at": "timestamp",
             },
         },
-        "research_run_stats_index": {
-            "format": "delta",
-            "partition_by": ["family_key", "timeframe"],
-            "constraints": ["unique(campaign_run_id, backtest_run_id)"],
-            "columns": {
-                "campaign_run_id": "string",
-                "backtest_run_id": "string",
-                "strategy_instance_id": "string",
-                "strategy_template_id": "string",
-                "family_id": "string",
-                "family_key": "string",
-                "dataset_version": "string",
-                "instrument_id": "string",
-                "contract_id": "string",
-                "timeframe": "string",
-                "window_id": "string",
-                "total_return": "double",
-                "sharpe": "double",
-                "sortino": "double",
-                "calmar": "double",
-                "max_drawdown": "double",
-                "profit_factor": "double",
-                "win_rate": "double",
-                "trade_count": "int",
-                "turnover": "double",
-                "commission_total": "double",
-                "slippage_total": "double",
-                "status": "string",
-                "created_at": "timestamp",
-            },
-        },
-        "research_rankings_index": {
-            "format": "delta",
-            "partition_by": ["family_key", "timeframe"],
-            "constraints": ["unique(campaign_run_id, ranking_id)"],
-            "columns": {
-                "campaign_run_id": "string",
-                "ranking_id": "string",
-                "strategy_instance_id": "string",
-                "backtest_run_id": "string",
-                "family_id": "string",
-                "family_key": "string",
-                "dataset_version": "string",
-                "timeframe": "string",
-                "rank": "int",
-                "objective_score": "double",
-                "score_total": "double",
-                "qualifies_for_projection": "bool",
-                "ranking_policy_version": "string",
-                "rank_reason_json": "json",
-                "created_at": "timestamp",
-            },
-        },
         "research_strategy_notes": {
             "format": "delta",
             "partition_by": ["entity_type", "note_kind"],
@@ -188,24 +139,6 @@ def build_campaign_run_id(*, campaign_id: str, run_id: str) -> str:
     return stable_registry_id(prefix="crun", payload={"campaign_id": campaign_id, "run_id": run_id})
 
 
-def build_strategy_space_id(
-    *,
-    selected_template_ids: tuple[str, ...],
-    strategy_space: dict[str, Any],
-    backtest_policy: dict[str, Any],
-    execution_policy: dict[str, Any],
-) -> str:
-    return stable_registry_id(
-        prefix="sspace",
-        payload={
-            "selected_template_ids": list(selected_template_ids),
-            "strategy_space": strategy_space,
-            "backtest_policy": backtest_policy,
-            "execution_policy": execution_policy,
-        },
-    )
-
-
 @dataclass(frozen=True)
 class RegistryTableWrite:
     table_name: str
@@ -229,7 +162,9 @@ def _read_rows(path: Path) -> list[dict[str, object]]:
     return read_delta_table_rows(path)
 
 
-def _replace_rows(rows: list[dict[str, object]], *, row: dict[str, object], key_fields: tuple[str, ...]) -> list[dict[str, object]]:
+def _replace_rows(
+    rows: list[dict[str, object]], *, row: dict[str, object], key_fields: tuple[str, ...]
+) -> list[dict[str, object]]:
     def _matches(candidate: dict[str, object]) -> bool:
         return all(candidate.get(field) == row.get(field) for field in key_fields)
 
@@ -244,10 +179,7 @@ def _append_rows(
     key_fields: tuple[str, ...],
 ) -> list[dict[str, object]]:
     merged = list(rows)
-    seen_keys = {
-        tuple(candidate.get(field) for field in key_fields)
-        for candidate in merged
-    }
+    seen_keys = {tuple(candidate.get(field) for field in key_fields) for candidate in merged}
     for row in new_rows:
         key = tuple(row.get(field) for field in key_fields)
         if key in seen_keys:
@@ -374,36 +306,6 @@ def write_campaign_run(
     table_path = _table_path(registry_root=registry_root, table_name=table_name)
     rows = _replace_rows(_read_rows(table_path), row=row, key_fields=("campaign_run_id",))
     return _write_table(registry_root=registry_root, table_name=table_name, rows=rows)
-
-
-def append_run_stats_index(
-    *,
-    registry_root: Path,
-    rows: list[dict[str, object]],
-) -> RegistryTableWrite:
-    table_name = "research_run_stats_index"
-    table_path = _table_path(registry_root=registry_root, table_name=table_name)
-    merged_rows = _append_rows(
-        _read_rows(table_path),
-        new_rows=rows,
-        key_fields=("campaign_run_id", "backtest_run_id"),
-    )
-    return _write_table(registry_root=registry_root, table_name=table_name, rows=merged_rows)
-
-
-def append_rankings_index(
-    *,
-    registry_root: Path,
-    rows: list[dict[str, object]],
-) -> RegistryTableWrite:
-    table_name = "research_rankings_index"
-    table_path = _table_path(registry_root=registry_root, table_name=table_name)
-    merged_rows = _append_rows(
-        _read_rows(table_path),
-        new_rows=rows,
-        key_fields=("campaign_run_id", "ranking_id"),
-    )
-    return _write_table(registry_root=registry_root, table_name=table_name, rows=merged_rows)
 
 
 def write_strategy_note(
