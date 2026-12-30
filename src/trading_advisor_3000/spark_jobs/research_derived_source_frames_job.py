@@ -18,7 +18,7 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     read_delta_table_arrow,
 )
 from trading_advisor_3000.product_plane.research.admission import admitted_compute
-from trading_advisor_3000.product_plane.research.datasets import (
+from trading_advisor_3000.product_plane.research.datasets.materialize import (
     research_dataset_store_contract,
 )
 from trading_advisor_3000.product_plane.research.derived_indicators.source_frames import (

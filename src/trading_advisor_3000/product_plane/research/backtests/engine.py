@@ -1225,6 +1225,8 @@ def build_input_bundle(
         raise KeyError("close")
     close_index = price["close"].index
     execution_metadata_columns = (
+        "instrument_id",
+        "contract_id",
         "active_contract_id",
         "roll_epoch",
         "roll_event_id",
@@ -3804,6 +3806,14 @@ def _search_run_row(
     }
 
 
+def _search_money_scope(series_frames: Sequence[ResearchSeriesFrame]) -> str:
+    version = current_money_model_version()
+    if is_historical_margin_run():
+        instruments = sorted({frame.instrument_id for frame in series_frames})
+        return f"{version}|{','.join(instruments)}"
+    return version
+
+
 def _run_optuna_family_search(
     *,
     series_frames: Sequence[ResearchSeriesFrame],
@@ -3835,7 +3845,7 @@ def _run_optuna_family_search(
     ranking_policy = _optuna_ranking_policy(optimizer_policy)
     started_at = _created_at()
     search_run_id_base = "VBTSEARCH-" + _stable_hash(
-        f"{current_money_model_version()}|"
+        f"{_search_money_scope(series_frames)}|"
         f"{backtest_batch_id}|{search_spec.family_key}|{search_spec.template_key}|optuna|{policy['n_trials']}"
     )
     optimizer_study_id = "OPTSTUDY-" + _stable_hash(
@@ -4499,7 +4509,7 @@ def run_vectorbt_family_search(
         )
     all_params = _parameter_rows(search_spec)
     search_run_id_base = "VBTSEARCH-" + _stable_hash(
-        f"{current_money_model_version()}|"
+        f"{_search_money_scope(series_frames)}|"
         f"{backtest_batch_id}|{search_spec.family_key}|{search_spec.template_key}|{len(all_params)}"
     )
     search_run_rows: list[dict[str, object]] = []

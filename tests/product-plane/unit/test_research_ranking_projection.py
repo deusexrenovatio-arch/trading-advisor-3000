@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import duckdb
 import pytest
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_rows
 from trading_advisor_3000.product_plane.research.backtests import (
     MONEY_MODEL_VERSION,
     RankingPolicy,
     default_ranking_policy,
     rank_backtest_results,
     score_optimizer_trial,
+    store,
 )
 from trading_advisor_3000.product_plane.research.backtests.projection import (
     CandidateProjectionRequest,
@@ -519,7 +521,6 @@ def test_ranking_blocks_projection_when_fold_count_is_too_low() -> None:
 
 def test_ranking_writes_strategy_evaluation_profile_artifact(tmp_path: Path) -> None:
     report = rank_backtest_results(
-        output_dir=tmp_path,
         batch_rows=[{"backtest_batch_id": "BTBATCH-STAGE6"}],
         run_rows=[
             _run_row(
@@ -556,14 +557,19 @@ def test_ranking_writes_strategy_evaluation_profile_artifact(tmp_path: Path) -> 
         ),
     )
 
-    profile_path = Path(str(report["output_paths"]["research_strategy_evaluation_profiles"]))
-    profile_rows = read_delta_table_rows(profile_path)
-
-    assert len(profile_rows) == 1
-    profile = profile_rows[0]
-    assert profile["policy_pass"] is True
-    assert profile["verdict"] == "research-only"
-    assert "missing_projected_candidate" in profile["blocker_reasons_json"]
+    with store.transaction(tmp_path) as db:
+        store.write(db, "research_strategy_evaluation_profiles", report["evaluation_profile_rows"])
+        db.commit()
+    with duckdb.connect(str(tmp_path / "research.duckdb"), read_only=True) as db:
+        (profile,) = db.execute("""
+            SELECT ranking_id, policy_pass, verdict, blocker_reasons_json
+            FROM research_strategy_evaluation_profiles
+        """).fetchall()
+    ranking_id, policy_pass, verdict, blockers = profile
+    assert ranking_id == report["ranking_rows"][0]["ranking_id"]
+    assert policy_pass is True
+    assert verdict == "research-only"
+    assert "missing_projected_candidate" in json.loads(blockers)
 
 
 def test_ranking_trade_stress_uses_composite_run_identity_when_run_ids_repeat() -> None:

@@ -1,0 +1,70 @@
+campaign_name: pair
+target_stage: backtest
+
+dataset:
+  dataset_version: daily-oi-msk-bf5bc36a
+  dataset_name: moex-cf-catch-up
+  universe_id: moex-futures
+  series_mode: continuous_front
+  timeframes: [15m, 1h, 4h, 1d]
+  base_timeframe: 15m
+  start_ts: ""
+  end_ts: ""
+  warmup_bars: 300
+  split_method: full
+  contract_ids: []
+  instrument_ids: [FUT_BR, FUT_NG]
+
+profiles:
+  indicator_set_version: indicators-v1
+  indicator_profile_version: core_v1
+  derived_indicator_set_version: derived-v1
+  derived_indicator_profile_version: core_v1
+
+strategy_space:
+  family_keys:
+    - ma_cross
+  template_ids: []
+  exclude_template_manifest_hashes: []
+  max_parameter_combinations: 2
+  search_space_overrides:
+    ma_cross:
+      fast_window: [10]
+      slow_window: [20, 50]
+
+backtest:
+  param_batch_size: 500
+  series_batch_size: 1
+  backtest_timeframe: 15m
+  fees_bps: 0.0
+  slippage_bps: 0.0
+  allow_short: true
+  window_count: 1
+  max_contracts: 1
+
+ranking_policy:
+  policy_id: research_screen_strict_v1
+  metric_order:
+    - sharpe
+    - profit_factor
+    - max_drawdown
+    - total_return
+  require_out_of_sample_pass: true
+  min_trade_count: 12
+  min_trade_count_per_fold: 4
+  min_fold_count: 2
+  max_drawdown_cap: 0.25
+  min_positive_fold_ratio: 0.67
+  stress_slippage_bps: 12.5
+  min_parameter_stability: 0.55
+  min_slippage_score: 0.6
+
+projection_policy:
+  selection_policy: all_policy_pass
+  max_candidates_per_partition: 2
+  min_robust_score: 0.55
+  decision_lag_bars_max: 4
+
+execution:
+  force_rematerialize: false
+  raise_on_error: true

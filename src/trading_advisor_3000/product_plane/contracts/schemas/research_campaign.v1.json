@@ -6,9 +6,6 @@
   "required": [
     "campaign_name",
     "target_stage",
-    "canonical_output_dir",
-    "materialized_root",
-    "runs_root",
     "dataset",
     "profiles",
     "strategy_space",
@@ -17,6 +14,8 @@
     "projection_policy",
     "execution"
   ],
+  "if": {"properties": {"target_stage": {"const": "backtest"}}},
+  "else": {"type": "object", "required": ["canonical_output_dir", "materialized_root", "runs_root"]},
   "$defs": {
     "ranking_policy_core": {
       "type": "object",
