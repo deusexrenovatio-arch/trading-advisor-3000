@@ -5,31 +5,71 @@ This runbook describes how to operate the current research plane without relying
 
 ## Official Route
 
-Use existing Dagster jobs for every supported research execution:
+Launch historical campaigns with the native Dagster job `research_backtest_job`.
+It runs in one process. It never schedules preparation, a database rebuild or
+signal projection. Use the independent `research_data_prep_job` only for
+authorized preparation work. This runbook's preparation sections describe that
+separate producer.
 
-```yaml
-campaign_config_path: product-plane/campaigns/fut_br_base_15m.explore.yaml
+### Run a historical campaign
+
+Use the project with its `strategy` dependencies, including DuckDB 2.0.0.
+The operator loads this checkout directly. It needs the selected market,
+accepted manifests, valuation metadata and historical money catalog in the
+production release. No application overlay, Spark, Delta, Git executable or
+Docker daemon is required to run this campaign.
+
+Set `$production` to the release root containing `market/storage-selection.json`
+and `money-store`. Choose a new `$output` directory outside that root.
+For a separate Windows DuckDB package, add `--duckdb $duckdb` to both commands,
+where the package directory contains `duckdb/` and `_duckdb.pyd`.
+
+```powershell
+python -E -P -B deployment/duckdb-production/dagster_backtest.py --production $production --campaign product-plane/campaigns/duckdb_br_ng_15m.backtest.yaml --output $output
+python -E -P -B deployment/duckdb-production/verify_campaign.py "$output/runs/pair/run" --production $production
 ```
 
-Launch the matching job in Dagster UI/daemon/CLI:
-- `research_data_prep_job`
-- `strategy_registry_refresh_job`
-- `research_backtest_job`
-- `research_projection_job`
+The same job accepts top-level `production`, `output` and either
+`campaign_config_path` or inline `campaign_config`. Use a new directory per run.
+Campaign v1 accepts a historical backtest without preparation paths. The locked
+configuration excludes preparation paths and Spark options. The selected
+publication is the sole authority for data and historical valuation.
 
-The config is mapped through `research_campaign_context`. It validates `research_campaign.v1.json`, writes immutable start artifacts, and expands the internal stage asset config. `run_campaign` is removed from the active product surface and must not be used as an operator route.
+The example tests two EMA parameter pairs on each of FUT_BR and FUT_NG at
+15 minutes. It caps positions at one contract with zero fees and slippage.
+Use the published continuous front, its complete timeframe set, full split
+and matching profiles. Custom input windows, validation splits, contract
+lists, refresh and projection are rejected. Historical margin can include
+later inputs. This job never authorizes paper or live trading.
 
-## How To Choose `target_stage`
+### Publication and readback
 
-Use `data_prep` when canonical data changed or indicator / derived-indicator definitions changed.
-This means research data prep only: datasets, instrument tree, bar views, base indicators, and derived indicators.
+Dagster admits the pinned market and valuation, compiles the template registry,
+runs the batch, ranks results, checks evaluation profiles and publishes the
+summary. Each underlying has its own execution clock and ranking partition.
+The ledger rejects a breach of current margin. No missing price or valuation
+is filled from another instrument.
 
-Use `backtest` when the reusable materialized layer is ready and you want strategy registry refresh, vectorbt family-search execution, and ranking outputs.
-For reused materialization, the Dagster backtest surface is `research_backtest_job` with campaign config on `research_campaign_context`; it must validate the existing gold layer and must not materialize data-prep assets.
+Every successful output has a single `research.duckdb` containing the registry,
+searches, trades, statistics, rankings, evaluations, indices and campaign record.
+Inspect `dagster.json` and `runs/<campaign_name>/run/` for the campaign lock,
+status and summary. Open the database read-only. For example, query the ranking
+index with this SQL.
 
-Use `projection` when ranked research results should become runtime candidates.
+```sql
+SELECT instrument_id, rank, family_key, score_total, trade_count_total
+FROM research_rankings_index
+ORDER BY instrument_id, rank
+```
 
-## Storage Expectations
+The verifier checks a nonempty end-to-end run. It reconciles the recorded
+selection, counts, per-instrument ranks, money model, indices, ledger and
+Dagster events. If the selection has since advanced, omit `--production` for
+a historical readback of that run's own evidence. An interrupted or failed
+transaction cannot publish a partial index. Inspect the failed step and
+start a new run with a fresh target. Preserve existing results.
+
+## Data preparation storage
 
 Recommended committed configs should point to `D:/TA3000-data`.
 For the accepted MOEX baseline, use:
@@ -221,7 +261,7 @@ For scheduled freshness:
 - `moex_cf_catch_up_after_moex_baseline_sensor` admits daily scope;
   `research_data_prep_after_moex_cf_catch_up_sensor` carries the same receipt to
   Research. `research_data_prep_after_moex_sensor` is a compatibility no-op.
-- `strategy_registry_refresh_job` remains separate and should be run when strategy inventory or campaign strategy-space inputs change
+- Historical backtests prepare their own registry on demand.
 
 For materialized-layer freshness:
 - partition identity is dataset/profile/instrument/contract/timeframe;
@@ -238,26 +278,7 @@ For Dagster memory behavior:
 - row counts for materialized tables should be read through Delta metadata/count helpers instead of loading full tables into the Dagster IO manager;
 - if a run shows large memory growth on an unchanged data-prep route, inspect whether a new asset started returning rows instead of a summary.
 
-For `backtest`:
-- `rows_by_table` for search specs, optimizer studies/trials, vectorbt search runs, param results, gate events, runs, stats, trades, orders, and drawdowns
-- `durations.total_seconds`
-- `dagster_selected_assets`
-- `dagster_materialized_assets`
-- `result_digest.ranking_top_rows`
-Backtest is expected to run from `StrategyFamilySearchSpec`, MTF-resolved inputs, vectorbt `SignalFactory.from_choice_func`, and vectorbt `Portfolio.from_signals`. A run that requires pre-materialized `StrategyInstance` rows before vectorbt is using the wrong route.
-When `reuse_existing_materialization=true`, `dagster_materialized_assets` should contain only backtest/ranking assets, not `research_datasets`, `research_indicator_frames`, or `research_derived_indicator_frames`.
-Backtest input reads must be Delta-native: dataset/version/instrument/timeframe/slice predicates and strategy-column projection happen in the Delta/Arrow layer before Python builds vectorbt matrices. If a run loads `research_bar_views`, `research_indicator_frames`, or `research_derived_indicator_frames` through Python row-object reloaders, treat it as the wrong route even if the run finishes.
-If `strategy_space.optimizer.engine=optuna`, inspect `research_optimizer_studies.delta` and `research_optimizer_trials.delta` as ask/tell search provenance; the trading result truth remains in the vectorbt param/result/ranking tables.
-For full or battle results, require a `research_campaign_runs.delta` row that points to the run folder. Delta-shaped benchmark folders under `research/runs/_benchmarks/` are useful for timing and proof, but they are not canonical campaign results and must not be used as ranking/projection truth.
-
-For `projection`:
-- candidate table row count
-- selection policy and lag settings
-- output path for `research_signal_candidates`
-- `result_digest.candidate_count`
-- `result_digest.candidate_rows_by_strategy`
-
-For all stages:
+## Data preparation artifacts
 - `campaign.lock.json`
 - `status.json`
 - `run-summary.json`
@@ -265,34 +286,22 @@ For all stages:
 - `logs/stdout.log`
 - `logs/stderr.log`
 
-## Expected Success Pattern
+## Successful data preparation
 
-A healthy run should show:
+A successful preparation run has the following evidence.
+
 - `status=success`
 - `campaign.lock.json` persisted
 - expected Delta tables present with `_delta_log`
 - materialized layer reused only when `materialization_key` matches and rematerialization was not forced
 
-Important distinction:
-- a green run means the route completed and the declared artifact set exists.
-- it does not automatically mean the strategy payload is useful.
-- if ranking or candidate outputs are `0`, treat that as a research/data issue, not as a platform success signal.
+This confirms preparation only. For a historical campaign, verify the committed
+DuckDB results and inspect the ranking policy separately.
 
-## Failure Interpretation
+## Preparation failures
 
-If data prep fails:
-- treat the materialized layer as invalid;
-- do not proceed to backtest or projection.
-
-If backtest fails:
-- inspect the JSON report first;
-- check strategy and timeframe selection before debugging engine details.
-- if the run is slow before vectorbt starts, check that the input loader is using native Delta filters and projected columns, not a full Python row scan.
-
-If projection fails:
-- confirm rankings were produced;
-- confirm selection policy is not filtering everything out.
-- if rankings exist but candidates are `0`, check `decision_lag_bars_max`, current signal freshness, and whether the selected policy requires `policy_pass=1`.
+If preparation fails, exclude its incomplete outputs. A historical campaign
+requires an independently accepted publication.
 
 ## Operational Boundary
 
@@ -303,9 +312,4 @@ blocks daily execution. Standalone rebuild requires explicit operation selection
 Do not treat implementation modules or benchmark tooling as separate supported run paths.
 
 
-Standalone strategy registry uses a read-only dataset context without expanding
-into CF/data writers. Backtest/projection helpers either consume existing prepared
-materialization with `reuse_existing_materialization=True`, or explicitly select
-`operation="rebuild"` before expanding into data prep. Missing prepared outputs or
-missing admission fail instead of authorizing an implicit rebuild. A data-prep
-rebuild still requires admission with `reuse=True`; that flag cannot authorize a writer.
+The historical strategy job has no rebuild operation. A missing input blocks the campaign.

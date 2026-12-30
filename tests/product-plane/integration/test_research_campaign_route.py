@@ -114,11 +114,13 @@ def test_backtest_disallows_forced_refresh() -> None:
 
 def test_research_runbooks_publish_dagster_job_route() -> None:
     old_command = "python -m trading_advisor_3000.product_plane.research.jobs.run_campaign"
-    route_text = (RUNBOOKS / "research-campaign-route.md").read_text(encoding="utf-8")
-    operations_text = (RUNBOOKS / "research-plane-operations.md").read_text(encoding="utf-8")
-
-    assert old_command not in route_text
-    assert old_command not in operations_text
-    assert "research_campaign_context" in route_text
-    assert RESEARCH_DATA_PREP_JOB_NAME in route_text
-    assert RESEARCH_BACKTEST_JOB_NAME in route_text
+    route = (RUNBOOKS / "research-campaign-route.md").read_text(encoding="utf-8")
+    operations = (RUNBOOKS / "research-plane-operations.md").read_text(encoding="utf-8")
+    assert "research_campaign_context" in route
+    for text in (route, operations):
+        assert old_command not in text
+        assert RESEARCH_DATA_PREP_JOB_NAME in text
+        assert RESEARCH_BACKTEST_JOB_NAME in text
+        assert "dagster_backtest.py" in text
+        assert "verify_campaign.py" in text
+        assert "research.duckdb" in text

@@ -447,8 +447,8 @@ remain separately unavailable; no promotion or production claim follows here.
 ## Purpose
 This page is the stable map of the current research platform.
 
-It replaces the old mental model where research was mostly a snapshot-centric path with a candidate table at the end.
-The primary route is now a materialized, versioned pipeline with explicit data-prep, strategy-registry, backtest, ranking, and projection stages.
+Historical strategy campaigns read a versioned publication and produce a registry,
+backtest results, rankings and evaluations. Data preparation runs separately.
 
 ## Historical strategy campaigns on DuckDB
 
@@ -477,7 +477,7 @@ selection or reinterpret old results as a new campaign.
 
 Accepted for the single-process Dagster route in the
 [Research operations guide](docs/runbooks/app/research-plane-operations.md).
-The prior release at `c85ad5a7` patched a copy of the valuation application
+The earlier prototype patched a copy of the valuation application
 and depended on a second storage engine. Dual writing would introduce two
 independent commit points. Implementation, isolated validation and service
 deployment require separate evidence. Revisit this decision before enabling
@@ -486,24 +486,19 @@ remote workers, concurrent writers or live projection.
 ## Primary Path
 
 ```text
-canonical data
-  -> research_datasets / research_bar_views
-  -> research_indicator_frames
-  -> research_derived_indicator_frames
-  -> strategy registry refresh, when strategy inventory changes or a campaign needs family templates
+selected read-only market and historical money publications
+  -> admission checks on bars, indicators and derived indicators
+  -> campaign-owned strategy registry
   -> research_strategy_families / research_strategy_templates / research_strategy_template_modules
   -> StrategyFamilySearchSpec
   -> MTF input resolver / vectorbt SignalFactory / vectorbt Portfolio.from_signals
   -> research_strategy_search_specs / research_optimizer_studies / research_optimizer_trials / research_optimizer_selections
-  -> research_validation_folds, when strict nested validation is configured
   -> research_vbt_search_runs / research_vbt_param_results / research_vbt_param_gate_events
-  -> compatibility runs / stats / trades / orders / drawdowns
+  -> runs / stats / trades / orders / drawdowns
   -> research_strategy_rankings / research_run_findings
-  -> research_signal_candidates
   -> research_strategy_evaluation_profiles
-  -> promotion events, only for selected winners
-  -> research_run_stats_index / research_rankings_index / research_strategy_notes
-  -> runtime
+  -> research_run_stats_index / research_rankings_index / research_campaign_runs
+  -> commit research.duckdb and verify from a separate connection
 ```
 
 What this means in practice:
@@ -512,18 +507,18 @@ What this means in practice:
 - strategy registry refresh is intentionally separate from data prep, so strategy inventory changes do not masquerade as canonical data freshness work;
 - historical strategy templates live in the campaign database; concrete `StrategyInstance` rows are created only after promotion from parametric results;
 - backtest inputs are read from DuckDB through SQL predicates and strategy-column projection before Python/vectorbt sees them;
-- reused backtest runs enter through `research_backtest_job` and validate the existing gold layer through `research_campaign_context` and `research_backtest_batches` run config instead of rematerializing data-prep assets;
+- `research_backtest_job` checks the selected publications and the requested instruments before it starts a batch.
 - vectorbt receives family-level MTF-resolved matrix inputs, generates entry/exit indices through `SignalFactory.from_choice_func`, and executes through `Portfolio.from_signals`;
 - futures contract sizing and monetary aggregates follow the [futures backtest money authority](docs/architecture/product-plane/futures-backtest-money-authority.md): the ledger interprets vectorbt trade events using execution economics, while Sharpe/Sortino/Calmar remain vectorbt metrics;
-- primary result identity is `param_hash`, while compatibility tables may still expose downstream run/stat/trade rows for ranking and projection consumers;
+- Ranking uses the instrument, run and parameter identity to distinguish results.
 - adaptive optimizer state belongs to the campaign database; Optuna proposes trial parameters, while `research_optimizer_studies`, `research_optimizer_trials`, and `research_optimizer_selections` explain selected `param_hash` rows. Persisted backtest results retain the distinct event-simulation and monetary-metric authorities above;
-- `nested_walk_forward_v1` separates optimizer-visible validation folds from blind confirmation folds; confirmation runs use the frozen selected `param_hash` and can only pass or fail the strategy evaluation verdict;
+- The historical DuckDB route rejects custom validation windows. The separate nested validation library does not establish independent validation of a campaign on this route.
 - `policy_pass` is only research ranking success; `research_strategy_evaluation_profiles` records paper-signal, paper-trade, and live-candidate readiness with blocker reasons in the same post-backtest evaluation output;
 - The Dagster session passes the computed batch to ranking by reference. DuckDB checks the resulting rankings and ledger within the same transaction before publication.
 - repeated research runs reuse the materialized layer and in-process cache;
 - [semantic compute contracts](docs/architecture/product-plane/semantic-compute-contract.md) distinguish numerical compatibility from operational source releases, QC/proof changes and physical schema; raw operation/resume/publication provenance remains exact;
 - successful historical runs publish statistics and ranking indices in the same database.
-- runtime consumes projected candidates instead of knowing research internals.
+- Historical results remain in Research. Projection is disabled.
 
 ## Strategy Registry Layer
 
@@ -561,14 +556,12 @@ This policy keeps inventory/provenance semantics stable while campaign routing r
 ## Stable Entry Points
 
 ### Supported Operational Route
-- Launch the matching existing Dagster job with `campaign_config_path` or inline `campaign_config` mapped through `research_campaign_context`.
-
-This is the only supported user-facing route.
-`research_campaign_context` validates the machine-readable campaign config, writes immutable start artifacts, and expands the internal stage asset config inside the Dagster run. The old `run_campaign` Python route is removed from the active product surface.
-
-Campaign contracts:
-- `research_campaign.v1.json`
-- `research_run_summary.v1.json`
+Use the [campaign runbook](https://github.com/deusexrenovatio-arch/trading-advisor-3000/blob/main/docs/runbooks/app/research-campaign-route.md) to start
+`research_backtest_job`. Supply `production`, a new `output` location and exactly
+one of `campaign_config_path` or inline `campaign_config`. Both forms use
+`research_campaign.v1.json`. The job validates its inputs, writes a campaign
+lock and publishes a `research_duckdb_campaign.v1` summary. The separate
+preparation job keeps the `research_run_summary.v1.json` contract.
 
 ### Removed Legacy API
 - `trading_advisor_3000.product_plane.research.run_research_from_bars(...)`
@@ -577,10 +570,10 @@ The inline Python L0 route is removed. Research L0 materialization goes through 
 
 ### Scheduled Freshness Contour
 - `research_data_prep_job`
-- `research_data_prep_after_moex_sensor`
+- `research_data_prep_after_moex_data_rebuild_sensor` in the product definitions
 
-Scheduled freshness stays Dagster-owned and follows `moex_baseline_update_job`.
-Strategy registry refresh stays campaign-driven instead of exposing a second operator CLI route.
+The Dagster preparation schedule is independent of historical campaigns.
+Preparation does not automatically start strategy jobs.
 
 ## What Is Materialized
 
@@ -598,7 +591,7 @@ Strategy registry layer:
 - `research_campaign_runs`
 - `research_run_stats_index`
 - `research_rankings_index`
-- `research_strategy_notes`
+- `research_run_findings`
 
 Backtest layer:
 - `research_strategy_search_specs`
@@ -620,25 +613,14 @@ Backtest layer:
 - `research_strategy_rankings`
 - `research_strategy_evaluation_profiles`
 
-Projection layer:
-- `research_signal_candidates`
-- `research_run_findings`
-
 ## Storage Model
 
-Research storage is split into two layers:
-- reusable gold outputs under `<materialized_root>/`
-- immutable run artifacts under `<runs_root>/<campaign_name>/<run_id>/`
+Each historical campaign owns `<output>/research.duckdb` and a matching
+`<output>/dagster.json`. Receipts live in `<output>/runs/<campaign_name>/run/`.
+Validate the registry, ranking and ledger against the receipts with
+`verify_campaign.py`. Benchmark timings cannot establish campaign success.
 
-Canonical research runs are created only by the matching Dagster research job. A canonical run must have a
-`research_campaign_runs` row that points at its `results_output_dir`, plus the matching
-`campaign.lock.json`, `run-summary.json`, `artifacts-index.json`, and Delta result tables.
-
-Benchmark or speed-proof tooling may write Delta-shaped artifacts for inspection, but it must
-use `<runs_root>/_benchmarks/<benchmark_id>/` and `artifact_role=benchmark_noncanonical`.
-Those folders are not campaign results, must not publish `research_campaign_runs`, and must
-not feed the global run-stat/ranking indices. JSON emitted by benchmark tooling is only a
-receipt with paths, counts, and timings.
+The following preparation rules apply only to the separate materialization jobs.
 
 `materialization_key` remains the reproducibility fingerprint for a gold snapshot and is stored in
 `materialization.lock.json` plus run metadata; it is not part of the physical folder layout.
@@ -646,20 +628,20 @@ receipt with paths, counts, and timings.
 Committed example configs should prefer external-first roots under `D:/TA3000-data`.
 Worktree-local roots are allowed only when a config explicitly asks for them.
 
-## Delta Input Contract
+## Historical input contract
 
-The battle research/backtest contour must not use Python row-object/list scans as a data-loading fallback.
-The accepted sequence is:
+The strategy engine filters and projects the published tables in DuckDB.
 
 ```text
-Delta table
-  -> native Delta predicates for dataset/version/instrument/timeframe/slice
+read-only DuckDB catalogs
+  -> SQL predicates for dataset/version/instrument/timeframe/slice
   -> native column projection from StrategyFamilySearchSpec requirements
   -> Arrow/Pandas frame
   -> MTF resolver and vectorbt matrices
 ```
 
-This keeps Python as orchestration and matrix preparation only.
+### Separate Delta preparation jobs
+
 Materialized research-table replacement follows the same boundary: replace a dataset version or an indicator/derived partition with Delta delete/append semantics, not by reading the full table into Python and writing the preserved rows back.
 Historical row-list helpers may remain for compatibility, small metadata, or tests, but they are not a supported route for `research_bar_views`, `research_indicator_frames`, or `research_derived_indicator_frames` in active research, backtest, ranking, or projection execution.
 

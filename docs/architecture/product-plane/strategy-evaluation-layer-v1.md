@@ -37,7 +37,7 @@ Inputs:
 
 Output:
 - `strategy_evaluation_profile.v1`;
-- persisted `research_strategy_evaluation_profiles.delta`;
+- historical campaign table `research_strategy_evaluation_profiles` in the run's `research.duckdb`
 - `verdict`, `promotion_state`, blocker reasons, missing-data gaps, and evidence snapshot.
 
 The evaluator can run with partial evidence after ranking and with enriched
