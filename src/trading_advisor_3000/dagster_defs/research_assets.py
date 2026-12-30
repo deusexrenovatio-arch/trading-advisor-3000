@@ -155,15 +155,6 @@ RESEARCH_DATA_PREP_AFTER_MOEX_CF_CATCH_UP_SENSOR_NAME = (
 MOEX_HISTORICAL_DATA_REBUILD_RESEARCH_PREP_SENSOR_NAME = (
     "research_data_prep_after_moex_data_rebuild_sensor"
 )
-RESEARCH_STRATEGY_REGISTRY_AFTER_DATA_PREP_SENSOR_NAME = (
-    "strategy_registry_refresh_after_research_data_prep_sensor"
-)
-RESEARCH_BACKTEST_AFTER_STRATEGY_REGISTRY_SENSOR_NAME = (
-    "research_backtest_after_strategy_registry_refresh_sensor"
-)
-RESEARCH_PROJECTION_AFTER_BACKTEST_SENSOR_NAME = (
-    "research_projection_after_research_backtest_sensor"
-)
 RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME = "research_campaign_failure_summary_sensor"
 
 RESEARCH_DATA_PREP_CANONICAL_OUTPUT_DIR_ENV = "TA3000_RESEARCH_DATA_PREP_CANONICAL_OUTPUT_DIR"
@@ -287,12 +278,7 @@ RESEARCH_ASSET_KEYS = (
     *RESEARCH_DATA_PREP_ASSETS,
     *MOEX_RESEARCH_INDICATOR_SIDECAR_ASSETS,
     "research_data_snapshot",
-    *STRATEGY_REGISTRY_REFRESH_ASSETS,
-    *RESEARCH_BACKTEST_ASSETS,
-    *RESEARCH_PROJECTION_ASSETS,
     RESEARCH_CAMPAIGN_DATA_PREP_SUMMARY_ASSET,
-    RESEARCH_CAMPAIGN_BACKTEST_SUMMARY_ASSET,
-    RESEARCH_CAMPAIGN_PROJECTION_SUMMARY_ASSET,
 )
 
 RESEARCH_DEPENDENCIES: dict[str, tuple[str, ...]] = {
@@ -327,39 +313,6 @@ RESEARCH_DEPENDENCIES: dict[str, tuple[str, ...]] = {
         "research_indicator_frames",
         "research_derived_indicator_frames",
         "continuous_front_indicator_acceptance_report",
-    ),
-    "research_strategy_families": ("research_datasets",),
-    "research_strategy_templates": ("research_strategy_families",),
-    "research_strategy_template_modules": ("research_strategy_templates",),
-    "research_backtest_batches": (
-        "research_datasets",
-        "research_indicator_frames",
-        "research_derived_indicator_frames",
-        "research_strategy_template_modules",
-    ),
-    "research_strategy_search_specs": ("research_backtest_batches",),
-    "research_vbt_search_runs": ("research_backtest_batches",),
-    "research_optimizer_studies": ("research_backtest_batches",),
-    "research_optimizer_trials": ("research_backtest_batches",),
-    "research_vbt_param_results": ("research_backtest_batches",),
-    "research_vbt_param_gate_events": ("research_backtest_batches",),
-    "research_vbt_ephemeral_indicator_cache": ("research_backtest_batches",),
-    "research_strategy_promotion_events": ("research_backtest_batches",),
-    "research_backtest_runs": ("research_backtest_batches",),
-    "research_strategy_stats": ("research_backtest_batches",),
-    "research_trade_records": ("research_backtest_batches",),
-    "research_order_records": ("research_backtest_batches",),
-    "research_drawdown_records": ("research_backtest_batches",),
-    "research_strategy_rankings": (
-        "research_backtest_runs",
-        "research_strategy_stats",
-        "research_trade_records",
-    ),
-    "research_strategy_evaluation_profiles": ("research_datasets", "research_strategy_rankings"),
-    "research_signal_candidates": (
-        "research_datasets",
-        "research_derived_indicator_frames",
-        "research_strategy_rankings",
     ),
 }
 
@@ -525,181 +478,9 @@ def research_asset_specs() -> list[AssetSpec]:
             outputs=("data_snapshot_manifest",),
         ),
         AssetSpec(
-            key="research_strategy_families",
-            description=(
-                "Materialize Stage 2 strategy family registry rows from the frozen "
-                "adapter inventory."
-            ),
-            inputs=("research_datasets_delta",),
-            outputs=("research_strategy_families_delta",),
-        ),
-        AssetSpec(
-            key="research_strategy_templates",
-            description=(
-                "Materialize Stage 2 strategy template registry rows emitted by compiler adapters."
-            ),
-            inputs=("research_strategy_families_delta",),
-            outputs=("research_strategy_templates_delta",),
-        ),
-        AssetSpec(
-            key="research_strategy_template_modules",
-            description=(
-                "Materialize Stage 2 strategy template-module rows with "
-                "deterministic adapter provenance."
-            ),
-            inputs=("research_strategy_templates_delta",),
-            outputs=("research_strategy_template_modules_delta",),
-        ),
-        AssetSpec(
-            key="research_backtest_batches",
-            description="Run vectorbt family-search surfaces over the materialized research plane.",
-            inputs=(
-                "research_datasets_delta",
-                "research_indicator_frames_delta",
-                "research_derived_indicator_frames_delta",
-                "research_strategy_template_modules_delta",
-            ),
-            outputs=("research_backtest_batches_delta",),
-        ),
-        AssetSpec(
-            key="research_strategy_search_specs",
-            description=(
-                "Expose family-level StrategyFamilySearchSpec rows used by vectorbt "
-                "parametric search."
-            ),
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_strategy_search_specs_delta",),
-        ),
-        AssetSpec(
-            key="research_vbt_search_runs",
-            description=(
-                "Expose vectorbt family-search run rows grouped by search spec, "
-                "clock, dataset, and chunk."
-            ),
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_vbt_search_runs_delta",),
-        ),
-        AssetSpec(
-            key="research_optimizer_studies",
-            description=(
-                "Expose Delta-first optimizer study provenance for adaptive "
-                "family-search campaigns."
-            ),
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_optimizer_studies_delta",),
-        ),
-        AssetSpec(
-            key="research_optimizer_trials",
-            description="Expose optimizer trial rows linked to vectorbt param_hash results.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_optimizer_trials_delta",),
-        ),
-        AssetSpec(
-            key="research_vbt_param_results",
-            description="Expose param_hash-level vectorbt metrics from family-search surfaces.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_vbt_param_results_delta",),
-        ),
-        AssetSpec(
-            key="research_vbt_param_gate_events",
-            description="Expose gate outcomes for each vectorbt family-search parameter row.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_vbt_param_gate_events_delta",),
-        ),
-        AssetSpec(
-            key="research_vbt_ephemeral_indicator_cache",
-            description=(
-                "Expose metadata for ephemeral vectorbt indicator inputs used by search surfaces."
-            ),
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_vbt_ephemeral_indicator_cache_delta",),
-        ),
-        AssetSpec(
-            key="research_strategy_promotion_events",
-            description=(
-                "Expose post-ranking promotion events from param_hash rows into "
-                "StrategyInstance records."
-            ),
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_strategy_promotion_events_delta",),
-        ),
-        AssetSpec(
-            key="research_backtest_runs",
-            description="Expose persisted backtest run rows from the Stage 5/6 vectorbt path.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_backtest_runs_delta",),
-        ),
-        AssetSpec(
-            key="research_strategy_stats",
-            description="Expose fold/run-level strategy statistics from backtest batches.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_strategy_stats_delta",),
-        ),
-        AssetSpec(
-            key="research_trade_records",
-            description="Expose persisted trade records from vectorbt backtest batches.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_trade_records_delta",),
-        ),
-        AssetSpec(
-            key="research_order_records",
-            description="Expose persisted order records from vectorbt backtest batches.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_order_records_delta",),
-        ),
-        AssetSpec(
-            key="research_drawdown_records",
-            description="Expose persisted drawdown records from vectorbt backtest batches.",
-            inputs=("research_backtest_batches_delta",),
-            outputs=("research_drawdown_records_delta",),
-        ),
-        AssetSpec(
-            key="research_strategy_rankings",
-            description=(
-                "Rank strategy variants over materialized backtest results using "
-                "Stage 6 robustness policy."
-            ),
-            inputs=(
-                "research_backtest_runs_delta",
-                "research_strategy_stats_delta",
-                "research_trade_records_delta",
-            ),
-            outputs=("research_strategy_rankings_delta",),
-        ),
-        AssetSpec(
-            key="research_strategy_evaluation_profiles",
-            description=(
-                "Expose strategy evaluation verdicts over ranked strategy research results."
-            ),
-            inputs=("research_datasets_delta", "research_strategy_rankings_delta"),
-            outputs=("research_strategy_evaluation_profiles_delta",),
-        ),
-        AssetSpec(
-            key="research_signal_candidates",
-            description="Project runtime-compatible candidates from ranked research results.",
-            inputs=(
-                "research_datasets_delta",
-                "research_derived_indicator_frames_delta",
-                "research_strategy_rankings_delta",
-            ),
-            outputs=("research_signal_candidates_delta",),
-        ),
-        AssetSpec(
             key=RESEARCH_CAMPAIGN_DATA_PREP_SUMMARY_ASSET,
             description="Finalize the Dagster-owned data-prep campaign run artifacts.",
             inputs=("research_campaign_context", "research_derived_indicator_frames_delta"),
-            outputs=("research_campaign_run_summary_json",),
-        ),
-        AssetSpec(
-            key=RESEARCH_CAMPAIGN_BACKTEST_SUMMARY_ASSET,
-            description="Finalize the Dagster-owned backtest campaign run artifacts.",
-            inputs=("research_campaign_context", "research_strategy_rankings_delta"),
-            outputs=("research_campaign_run_summary_json",),
-        ),
-        AssetSpec(
-            key=RESEARCH_CAMPAIGN_PROJECTION_SUMMARY_ASSET,
-            description="Finalize the Dagster-owned projection campaign run artifacts.",
-            inputs=("research_campaign_context", "research_signal_candidates_delta"),
             outputs=("research_campaign_run_summary_json",),
         ),
     ]
@@ -764,7 +545,6 @@ def _research_config_schema() -> dict[str, object]:
         "volume_profile_raw_1m_table_path": Field(str, default_value="", is_required=False),
         "volume_profile_tick_size_by_instrument": Field(dict, default_value={}, is_required=False),
         "code_version": str,
-        "start_strategy_cascade": Field(bool, default_value=False, is_required=False),
         "prepare_strategy_space": Field(bool, default_value=False, is_required=False),
         "strategy_space": dict,
         "strategy_space_id": str,
@@ -853,7 +633,7 @@ def _research_campaign_job_config_mapping(dagster_job_name: str) -> ConfigMappin
 
 
 _CAMPAIGN_TARGETS_BY_JOB = {
-    RESEARCH_DATA_PREP_JOB_NAME: {"data_prep", "backtest", "projection"},
+    RESEARCH_DATA_PREP_JOB_NAME: {"data_prep"},
     STRATEGY_REGISTRY_REFRESH_JOB_NAME: {"backtest", "projection"},
     RESEARCH_BACKTEST_JOB_NAME: {"backtest", "projection"},
     RESEARCH_PROJECTION_JOB_NAME: {"projection"},
@@ -997,7 +777,6 @@ def _campaign_research_config(
             common["continuous_front_indicator_sidecar_materialization_mode"]
         ),
         code_version="dagster-first-research-campaign",
-        start_strategy_cascade=str(normalized_config["target_stage"]) in {"backtest", "projection"},
         strategy_space=dict(common["strategy_space"]),
         param_batch_size=int(common["param_batch_size"]),
         series_batch_size=int(common["series_batch_size"]),
@@ -1196,26 +975,6 @@ def _build_research_campaign_context_payload(
     return payload
 
 
-def _context_config_for_next_campaign_job(
-    run_config: object,
-    *,
-    upstream_run_id: str,
-    dagster_job_name: str,
-) -> dict[str, object] | None:
-    context_config = _campaign_context_config_from_run_config(run_config)
-    if context_config is None:
-        return None
-    copied = dict(context_config)
-    copied["dagster_job_name"] = dagster_job_name
-    copied["run_id"] = str(copied.get("run_id") or upstream_run_id)
-    return copied
-
-
-def _target_stage_from_campaign_context_config(context_config: Mapping[str, object]) -> str:
-    normalized_config, _, _ = _normalized_campaign_from_context_config(context_config)
-    return str(normalized_config["target_stage"])
-
-
 def build_research_campaign_run_config(
     *,
     operation: str | None = None,
@@ -1300,26 +1059,6 @@ def _campaign_run_config_from_context_config(
     )
 
 
-def _campaign_run_config_for_next_job(
-    *,
-    upstream_run_config: object,
-    upstream_run_id: str,
-    dagster_job_name: str,
-    allowed_target_stages: set[str],
-) -> dict[str, object] | None:
-    next_context = _context_config_for_next_campaign_job(
-        upstream_run_config,
-        upstream_run_id=upstream_run_id,
-        dagster_job_name=dagster_job_name,
-    )
-    if next_context is None:
-        return None
-    target_stage = _target_stage_from_campaign_context_config(next_context)
-    if target_stage not in allowed_target_stages:
-        return None
-    return _campaign_run_config_from_context_config(next_context)
-
-
 def _scheduled_research_data_prep_campaign_config(
     *,
     canonical_output_dir: Path,
@@ -1341,7 +1080,7 @@ def _scheduled_research_data_prep_campaign_config(
     base_timeframe = DEFAULT_RESEARCH_DATA_PREP_BASE_TIMEFRAME
     return {
         "campaign_name": "scheduled_research_data_prep",
-        "target_stage": "projection",
+        "target_stage": "data_prep",
         "canonical_output_dir": canonical_output_dir.resolve().as_posix(),
         "materialized_root": materialized_root.as_posix(),
         "runs_root": runs_root.as_posix(),
@@ -4487,44 +4226,11 @@ def _research_config_from_run_config(run_config: object) -> dict[str, object] | 
     return None
 
 
-def _research_dataset_version_from_context(
-    context: object, research_config: Mapping[str, object] | None = None
-) -> str:
-    if research_config is not None:
-        dataset_version = research_config.get("dataset_version")
-        if dataset_version:
-            return str(dataset_version)
-    tags = getattr(getattr(context, "dagster_run", object()), "tags", {}) or {}
-    if isinstance(tags, Mapping):
-        dataset_version = tags.get("ta3000/dataset_version")
-        if dataset_version:
-            return str(dataset_version)
-    return DEFAULT_RESEARCH_DATA_PREP_DATASET_VERSION
-
-
 def _research_series_mode_from_config(research_config: Mapping[str, object] | None) -> str:
     if research_config is None:
         return ""
     series_mode = research_config.get("series_mode")
     return str(series_mode) if series_mode else ""
-
-
-def _strategy_registry_run_config_from_research_config(
-    research_config: Mapping[str, object],
-    *,
-    upstream_run_id: str,
-) -> dict[str, object]:
-    registry_config = dict(research_config)
-    registry_config["campaign_run_id"] = f"strategy_registry_after_{upstream_run_id}"
-    registry_config["code_version"] = "strategy-registry-after-research-data-prep"
-    registry_config["prepare_strategy_space"] = True
-    return {
-        "ops": {
-            "research_datasets": {
-                "config": registry_config,
-            }
-        }
-    }
 
 
 def _research_data_prep_run_config_from_research_config(
@@ -4536,52 +4242,6 @@ def _research_data_prep_run_config_from_research_config(
                 "config": dict(research_config),
             }
             for op_name in _RESEARCH_DATA_PREP_CONFIG_OPS
-        }
-    }
-
-
-def _backtest_run_config_from_research_config(
-    research_config: Mapping[str, object],
-    *,
-    upstream_run_id: str,
-) -> dict[str, object]:
-    campaign_run_id = f"research_backtest_after_{upstream_run_id}"
-    backtest_config = _prepare_strategy_space_run_config(
-        dict(research_config),
-        campaign_id="camp_regular_research_cascade",
-        campaign_run_id=campaign_run_id,
-    )
-    backtest_config["campaign_run_id"] = campaign_run_id
-    backtest_config["code_version"] = "research-backtest-after-strategy-registry"
-    backtest_config["reuse_existing_materialization"] = True
-    return {
-        "ops": {
-            "research_backtest_batches": {
-                "config": backtest_config,
-            }
-        }
-    }
-
-
-def _projection_run_config_from_research_config(
-    research_config: Mapping[str, object],
-    *,
-    upstream_run_id: str,
-) -> dict[str, object]:
-    campaign_run_id = f"research_projection_after_{upstream_run_id}"
-    projection_config = _prepare_strategy_space_run_config(
-        dict(research_config),
-        campaign_id="camp_regular_research_cascade",
-        campaign_run_id=campaign_run_id,
-    )
-    projection_config["campaign_run_id"] = campaign_run_id
-    projection_config["code_version"] = "research-projection-after-backtest"
-    projection_config["reuse_existing_materialization"] = True
-    return {
-        "ops": {
-            "research_signal_candidates": {
-                "config": projection_config,
-            }
         }
     }
 
@@ -4621,7 +4281,6 @@ def build_research_data_prep_run_config(
     data_snapshot_raw_output_dir: Path | None = None,
     data_snapshot_manifest_path: Path | None = None,
     code_version: str = "research-data-prep-after-moex",
-    start_strategy_cascade: bool = False,
 ) -> dict[str, object]:
     resolved_canonical_output_dir = (
         canonical_output_dir.resolve()
@@ -4705,7 +4364,6 @@ def build_research_data_prep_run_config(
             continuous_front_indicator_sidecar_materialization_mode
         ),
         code_version=code_version,
-        start_strategy_cascade=start_strategy_cascade,
         strategy_space_id="",
         combination_count=0,
     )
@@ -5198,138 +4856,6 @@ def research_data_prep_after_moex_data_rebuild_sensor(context):
 
 
 @run_status_sensor(
-    run_status=DagsterRunStatus.SUCCESS,
-    name=RESEARCH_STRATEGY_REGISTRY_AFTER_DATA_PREP_SENSOR_NAME,
-    monitored_jobs=[research_data_prep_job],
-    request_job=strategy_registry_refresh_job,
-    default_status=DefaultSensorStatus.RUNNING,
-    description=(
-        "Start strategy_registry_refresh_job after explicitly strategy-enabled "
-        "research_data_prep_job runs."
-    ),
-)
-def strategy_registry_refresh_after_research_data_prep_sensor(context):
-    upstream_run_id = str(context.dagster_run.run_id)
-    upstream_run_config = context.dagster_run.run_config
-    next_run_config = _campaign_run_config_for_next_job(
-        upstream_run_config=upstream_run_config,
-        upstream_run_id=upstream_run_id,
-        dagster_job_name=STRATEGY_REGISTRY_REFRESH_JOB_NAME,
-        allowed_target_stages={"backtest", "projection"},
-    )
-    if next_run_config is None:
-        research_config = _research_config_from_run_config(upstream_run_config)
-        if research_config is None or not bool(
-            research_config.get("start_strategy_cascade", False)
-        ):
-            return None
-        next_run_config = _strategy_registry_run_config_from_research_config(
-            research_config,
-            upstream_run_id=upstream_run_id,
-        )
-    else:
-        research_config = _research_config_from_run_config(next_run_config)
-    dataset_version = _research_dataset_version_from_context(context, research_config)
-    series_mode = _research_series_mode_from_config(research_config)
-    return RunRequest(
-        run_key=f"{STRATEGY_REGISTRY_REFRESH_JOB_NAME}:{upstream_run_id}",
-        run_config=next_run_config,
-        tags={
-            "ta3000/upstream_job": RESEARCH_DATA_PREP_JOB_NAME,
-            "ta3000/upstream_run_id": upstream_run_id,
-            "ta3000/dataset_version": dataset_version,
-            "ta3000/series_mode": series_mode,
-        },
-    )
-
-
-@run_status_sensor(
-    run_status=DagsterRunStatus.SUCCESS,
-    name=RESEARCH_BACKTEST_AFTER_STRATEGY_REGISTRY_SENSOR_NAME,
-    monitored_jobs=[strategy_registry_refresh_job],
-    request_job=research_backtest_job,
-    default_status=DefaultSensorStatus.RUNNING,
-    description="Start research_backtest_job after strategy_registry_refresh_job succeeds.",
-)
-def research_backtest_after_strategy_registry_sensor(context):
-    upstream_run_id = str(context.dagster_run.run_id)
-    upstream_run_config = context.dagster_run.run_config
-    next_run_config = _campaign_run_config_for_next_job(
-        upstream_run_config=upstream_run_config,
-        upstream_run_id=upstream_run_id,
-        dagster_job_name=RESEARCH_BACKTEST_JOB_NAME,
-        allowed_target_stages={"backtest", "projection"},
-    )
-    if next_run_config is None:
-        research_config = _research_config_from_run_config(upstream_run_config)
-        if research_config is None or not bool(
-            research_config.get("start_strategy_cascade", False)
-        ):
-            return None
-        next_run_config = _backtest_run_config_from_research_config(
-            research_config,
-            upstream_run_id=upstream_run_id,
-        )
-    else:
-        research_config = _research_config_from_run_config(next_run_config)
-    dataset_version = _research_dataset_version_from_context(context, research_config)
-    series_mode = _research_series_mode_from_config(research_config)
-    return RunRequest(
-        run_key=f"{RESEARCH_BACKTEST_JOB_NAME}:{upstream_run_id}",
-        run_config=next_run_config,
-        tags={
-            "ta3000/upstream_job": STRATEGY_REGISTRY_REFRESH_JOB_NAME,
-            "ta3000/upstream_run_id": upstream_run_id,
-            "ta3000/dataset_version": dataset_version,
-            "ta3000/series_mode": series_mode,
-        },
-    )
-
-
-@run_status_sensor(
-    run_status=DagsterRunStatus.SUCCESS,
-    name=RESEARCH_PROJECTION_AFTER_BACKTEST_SENSOR_NAME,
-    monitored_jobs=[research_backtest_job],
-    request_job=research_projection_job,
-    default_status=DefaultSensorStatus.RUNNING,
-    description="Start research_projection_job after research_backtest_job succeeds.",
-)
-def research_projection_after_backtest_sensor(context):
-    upstream_run_id = str(context.dagster_run.run_id)
-    upstream_run_config = context.dagster_run.run_config
-    next_run_config = _campaign_run_config_for_next_job(
-        upstream_run_config=upstream_run_config,
-        upstream_run_id=upstream_run_id,
-        dagster_job_name=RESEARCH_PROJECTION_JOB_NAME,
-        allowed_target_stages={"projection"},
-    )
-    if next_run_config is None:
-        research_config = _research_config_from_run_config(upstream_run_config)
-        if research_config is None or not bool(
-            research_config.get("start_strategy_cascade", False)
-        ):
-            return None
-        next_run_config = _projection_run_config_from_research_config(
-            research_config,
-            upstream_run_id=upstream_run_id,
-        )
-    else:
-        research_config = _research_config_from_run_config(next_run_config)
-    dataset_version = _research_dataset_version_from_context(context, research_config)
-    series_mode = _research_series_mode_from_config(research_config)
-    return RunRequest(
-        run_key=f"{RESEARCH_PROJECTION_JOB_NAME}:{upstream_run_id}",
-        run_config=next_run_config,
-        tags={
-            "ta3000/upstream_job": RESEARCH_BACKTEST_JOB_NAME,
-            "ta3000/upstream_run_id": upstream_run_id,
-            "ta3000/dataset_version": dataset_version,
-            "ta3000/series_mode": series_mode,
-        },
-    )
-
-
-@run_status_sensor(
     run_status=DagsterRunStatus.FAILURE,
     name=RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME,
     monitored_jobs=[
@@ -5469,15 +4995,6 @@ def _resolve_expected_materialization(selection: Sequence[str]) -> list[str]:
     return [name for name in RESEARCH_ASSET_KEYS if name in resolved]
 
 
-def _requires_strategy_space(asset_names: Sequence[str]) -> bool:
-    strategy_space_assets = {
-        *STRATEGY_REGISTRY_REFRESH_ASSETS,
-        *RESEARCH_BACKTEST_ASSETS,
-        *RESEARCH_PROJECTION_ASSETS,
-    }
-    return any(asset_name in strategy_space_assets for asset_name in asset_names)
-
-
 def _research_run_config(
     *,
     canonical_output_dir: Path,
@@ -5512,7 +5029,6 @@ def _research_run_config(
     continuous_front_indicator_qc_mode: str = "hot_path",
     continuous_front_indicator_sidecar_materialization_mode: str = "auto",
     code_version: str = "research-orchestration",
-    start_strategy_cascade: bool = False,
     strategy_space: dict[str, object] | None = None,
     strategy_space_id: str = "",
     search_specs: Sequence[dict[str, object]] = (),
@@ -5605,7 +5121,6 @@ def _research_run_config(
             continuous_front_indicator_sidecar_materialization_mode
         ),
         "code_version": code_version,
-        "start_strategy_cascade": start_strategy_cascade,
         "strategy_space": resolved_strategy_space,
         "strategy_space_id": strategy_space_id,
         "search_specs": [dict(item) for item in search_specs],
@@ -5681,38 +5196,6 @@ def _materialize_research_assets(
     continuous_front_indicator_qc_mode: str = "hot_path",
     continuous_front_indicator_sidecar_materialization_mode: str = "auto",
     code_version: str = "research-orchestration",
-    strategy_space: dict[str, object] | None = None,
-    combination_count: int = 1,
-    param_batch_size: int = 25,
-    series_batch_size: int = 4,
-    backtest_timeframe: str = "",
-    backtest_contract_ids: Sequence[str] = (),
-    backtest_instrument_ids: Sequence[str] = (),
-    fees_bps: float = 0.0,
-    slippage_bps: float = 0.0,
-    allow_short: bool = True,
-    window_count: int = 1,
-    sizing_mode: str = SIZING_MODE_RISK_PER_TRADE,
-    risk_per_trade_pct: float = 0.01,
-    max_contracts: int | None = None,
-    max_margin_fraction: float | None = 1.0,
-    commission_per_contract: float = 0.0,
-    slippage_ticks: float = 0.0,
-    ranking_policy_id: str = DEFAULT_RANKING_POLICY_ID,
-    ranking_metric_order: Sequence[str] = DEFAULT_RANKING_METRIC_ORDER,
-    require_out_of_sample_pass: bool = True,
-    min_trade_count: int = DEFAULT_RANKING_MIN_TRADE_COUNT,
-    min_trade_count_per_fold: int = DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
-    min_fold_count: int = DEFAULT_RANKING_MIN_FOLD_COUNT,
-    max_drawdown_cap: float = DEFAULT_RANKING_MAX_DRAWDOWN_CAP,
-    min_positive_fold_ratio: float = DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
-    stress_slippage_bps: float = DEFAULT_RANKING_STRESS_SLIPPAGE_BPS,
-    min_parameter_stability: float = DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
-    min_slippage_score: float = DEFAULT_RANKING_MIN_SLIPPAGE_SCORE,
-    selection_policy: str = "top_robust_per_series",
-    max_candidates_per_partition: int = 1,
-    min_robust_score: float = 0.55,
-    decision_lag_bars_max: int = 1,
     reuse_existing_materialization: bool = False,
     expand_dependencies: bool = True,
     raise_on_error: bool = True,
@@ -5736,19 +5219,6 @@ def _materialize_research_assets(
         materialized_output_dir=materialized_output_dir,
         results_output_dir=results_output_dir,
     )
-    if (
-        reuse_existing_materialization
-        and selected_assets
-        and set(selected_assets).issubset(STRATEGY_REGISTRY_REFRESH_ASSETS)
-    ):
-        # The existing strategy assets consume this DTO through Dagster's IO
-        # manager. Include its read-only producer, never the CF/data writers.
-        read_route = {"research_datasets", *STRATEGY_REGISTRY_REFRESH_ASSETS}
-        expected_materialized_assets = [
-            name
-            for name in _resolve_expected_materialization(selected_assets)
-            if name in read_route
-        ]
     data_writers = {
         "continuous_front_bars",
         "research_datasets",
@@ -5763,41 +5233,6 @@ def _materialize_research_assets(
     if needs_admission and operation != "rebuild" and refresh_admission is None:
         raise ValueError("Research materialization admission required; explicitly select rebuild")
     registry_root = research_registry_root(materialized_root=resolved_materialized_output_dir)
-    strategy_space_id = ""
-    search_specs: list[dict[str, object]] = []
-    resolved_combination_count = combination_count
-    if _requires_strategy_space(expected_materialized_assets):
-        prepared_strategy_space = prepare_strategy_space(
-            registry_root=registry_root,
-            strategy_space=dict(strategy_space or _default_strategy_space()),
-            backtest_policy={
-                "combination_count": combination_count,
-                "param_batch_size": param_batch_size,
-                "series_batch_size": series_batch_size,
-                "backtest_timeframe": backtest_timeframe,
-            },
-            execution_policy={
-                "fees_bps": fees_bps,
-                "slippage_bps": slippage_bps,
-                "allow_short": allow_short,
-                "window_count": window_count,
-                "sizing_mode": sizing_mode,
-                "risk_per_trade_pct": risk_per_trade_pct,
-                "max_contracts": max_contracts,
-                "max_margin_fraction": max_margin_fraction,
-                "commission_per_contract": commission_per_contract,
-                "slippage_ticks": slippage_ticks,
-            },
-            campaign_id=campaign_id,
-            campaign_run_id=campaign_run_id,
-            created_at="2026-04-18T00:00:00Z",
-        )
-        strategy_space_id = prepared_strategy_space.strategy_space_id
-        search_specs = [spec.to_dict() for spec in prepared_strategy_space.family_search_specs]
-        resolved_combination_count = _strategy_space_combination_count(
-            dict(strategy_space or _default_strategy_space()),
-            prepared_strategy_space.family_search_specs,
-        )
     output_paths = _research_output_paths(
         registry_root=registry_root,
         materialized_output_dir=resolved_materialized_output_dir,
@@ -5836,40 +5271,6 @@ def _materialize_research_assets(
             continuous_front_indicator_sidecar_materialization_mode
         ),
         code_version=code_version,
-        strategy_space=dict(strategy_space or _default_strategy_space()),
-        strategy_space_id=strategy_space_id,
-        search_specs=search_specs,
-        combination_count=resolved_combination_count,
-        param_batch_size=param_batch_size,
-        series_batch_size=series_batch_size,
-        backtest_timeframe=backtest_timeframe,
-        backtest_contract_ids=backtest_contract_ids,
-        backtest_instrument_ids=backtest_instrument_ids,
-        fees_bps=fees_bps,
-        slippage_bps=slippage_bps,
-        allow_short=allow_short,
-        window_count=window_count,
-        sizing_mode=sizing_mode,
-        risk_per_trade_pct=risk_per_trade_pct,
-        max_contracts=max_contracts,
-        max_margin_fraction=max_margin_fraction,
-        commission_per_contract=commission_per_contract,
-        slippage_ticks=slippage_ticks,
-        ranking_policy_id=ranking_policy_id,
-        ranking_metric_order=ranking_metric_order,
-        require_out_of_sample_pass=require_out_of_sample_pass,
-        min_trade_count=min_trade_count,
-        min_trade_count_per_fold=min_trade_count_per_fold,
-        min_fold_count=min_fold_count,
-        max_drawdown_cap=max_drawdown_cap,
-        min_positive_fold_ratio=min_positive_fold_ratio,
-        stress_slippage_bps=stress_slippage_bps,
-        min_parameter_stability=min_parameter_stability,
-        min_slippage_score=min_slippage_score,
-        selection_policy=selection_policy,
-        max_candidates_per_partition=max_candidates_per_partition,
-        min_robust_score=min_robust_score,
-        decision_lag_bars_max=decision_lag_bars_max,
         reuse_existing_materialization=reuse_existing_materialization,
     )
 
@@ -5878,12 +5279,6 @@ def _materialize_research_assets(
             research_config, operation=operation, refresh_admission=refresh_admission
         )
     op_configs = _research_data_prep_run_config_from_research_config(research_config)["ops"]
-    op_configs.update(
-        {
-            "research_backtest_batches": {"config": research_config},
-            "research_signal_candidates": {"config": research_config},
-        }
-    )
 
     result = materialize(
         assets=list(RESEARCH_ASSETS),
@@ -5900,7 +5295,7 @@ def _materialize_research_assets(
 
     report: dict[str, object] = {
         "success": bool(result.success),
-        "strategy_space_id": strategy_space_id,
+        "strategy_space_id": "",
         "selected_assets": selected_assets,
         "materialized_assets": expected_materialized_assets,
         "output_paths": output_paths,
@@ -5935,10 +5330,6 @@ def _materialize_research_assets(
             timeframes=timeframes,
             dataset_instrument_ids=dataset_instrument_ids,
         )
-    findings_path = Path(output_paths["research_run_findings"])
-    if has_delta_log(findings_path):
-        rows_by_table["research_run_findings"] = count_delta_table_rows(findings_path)
-        total_rows_by_table["research_run_findings"] = rows_by_table["research_run_findings"]
     for table_name in CF_INDICATOR_TABLES:
         table_path = Path(output_paths[table_name])
         if has_delta_log(table_path):
@@ -6502,412 +5893,5 @@ def materialize_moex_indicator_sidecar_assets(
         default_assets=MOEX_RESEARCH_INDICATOR_SIDECAR_ASSETS,
         allowed_assets=MOEX_RESEARCH_INDICATOR_SIDECAR_ASSETS,
         reuse_existing_materialization=reuse_existing_materialization,
-        raise_on_error=raise_on_error,
-    )
-
-
-def materialize_strategy_registry_refresh_assets(
-    *,
-    canonical_output_dir: Path,
-    research_output_dir: Path | None = None,
-    materialized_output_dir: Path | None = None,
-    results_output_dir: Path | None = None,
-    campaign_id: str = "camp_research_route",
-    campaign_run_id: str = "crun_research_route",
-    dataset_version: str,
-    dataset_name: str = "strategy-registry-refresh",
-    universe_id: str = "moex-futures",
-    timeframes: Sequence[str],
-    base_timeframe: str = "",
-    start_ts: str = "",
-    end_ts: str = "",
-    warmup_bars: int = DEFAULT_RESEARCH_DATA_PREP_WARMUP_BARS,
-    split_method: str = "holdout",
-    validation_plan: Mapping[str, object] | None = None,
-    series_mode: str = "contract",
-    continuous_front_policy: dict[str, object] | None = None,
-    calendar_roll_schedule: dict[str, object] | None = None,
-    dataset_contract_ids: Sequence[str] = (),
-    dataset_instrument_ids: Sequence[str] = (),
-    indicator_set_version: str = "indicators-v1",
-    indicator_profile_version: str = "core_v1",
-    derived_indicator_set_version: str = DEFAULT_DERIVED_INDICATOR_SET_VERSION,
-    derived_indicator_profile_version: str = "core_v1",
-    volume_profile_raw_1m_table_path: str | Path | None = None,
-    volume_profile_tick_size_by_instrument: Mapping[str, float] | None = None,
-    code_version: str = "strategy-registry-refresh-orchestration",
-    strategy_space: dict[str, object] | None = None,
-    combination_count: int = 1,
-    param_batch_size: int = 25,
-    series_batch_size: int = 4,
-    backtest_timeframe: str = "",
-    backtest_contract_ids: Sequence[str] = (),
-    backtest_instrument_ids: Sequence[str] = (),
-    fees_bps: float = 0.0,
-    slippage_bps: float = 0.0,
-    allow_short: bool = True,
-    window_count: int = 1,
-    sizing_mode: str = SIZING_MODE_RISK_PER_TRADE,
-    risk_per_trade_pct: float = 0.01,
-    max_contracts: int | None = None,
-    max_margin_fraction: float | None = 1.0,
-    commission_per_contract: float = 0.0,
-    slippage_ticks: float = 0.0,
-    reuse_existing_materialization: bool = True,
-    selection: Sequence[str] | None = None,
-    raise_on_error: bool = True,
-) -> dict[str, object]:
-    if not reuse_existing_materialization:
-        raise ValueError(
-            "strategy registry refresh requires prepared research data; "
-            "run explicit data-prep rebuild first"
-        )
-    return _materialize_research_assets(
-        canonical_output_dir=canonical_output_dir,
-        research_output_dir=research_output_dir,
-        materialized_output_dir=materialized_output_dir,
-        results_output_dir=results_output_dir,
-        campaign_id=campaign_id,
-        campaign_run_id=campaign_run_id,
-        dataset_version=dataset_version,
-        dataset_name=dataset_name,
-        universe_id=universe_id,
-        timeframes=timeframes,
-        base_timeframe=base_timeframe,
-        start_ts=start_ts,
-        end_ts=end_ts,
-        warmup_bars=warmup_bars,
-        split_method=split_method,
-        validation_plan=validation_plan,
-        series_mode=series_mode,
-        continuous_front_policy=continuous_front_policy,
-        calendar_roll_schedule=calendar_roll_schedule,
-        dataset_contract_ids=dataset_contract_ids,
-        dataset_instrument_ids=dataset_instrument_ids,
-        default_assets=STRATEGY_REGISTRY_REFRESH_ASSETS,
-        allowed_assets=STRATEGY_REGISTRY_REFRESH_ASSETS,
-        selection=selection,
-        indicator_set_version=indicator_set_version,
-        indicator_profile_version=indicator_profile_version,
-        derived_indicator_set_version=derived_indicator_set_version,
-        derived_indicator_profile_version=derived_indicator_profile_version,
-        volume_profile_raw_1m_table_path=volume_profile_raw_1m_table_path,
-        volume_profile_tick_size_by_instrument=volume_profile_tick_size_by_instrument,
-        code_version=code_version,
-        strategy_space=strategy_space,
-        combination_count=combination_count,
-        param_batch_size=param_batch_size,
-        series_batch_size=series_batch_size,
-        backtest_timeframe=backtest_timeframe,
-        backtest_contract_ids=backtest_contract_ids,
-        backtest_instrument_ids=backtest_instrument_ids,
-        fees_bps=fees_bps,
-        slippage_bps=slippage_bps,
-        allow_short=allow_short,
-        window_count=window_count,
-        sizing_mode=sizing_mode,
-        risk_per_trade_pct=risk_per_trade_pct,
-        max_contracts=max_contracts,
-        max_margin_fraction=max_margin_fraction,
-        commission_per_contract=commission_per_contract,
-        slippage_ticks=slippage_ticks,
-        reuse_existing_materialization=reuse_existing_materialization,
-        expand_dependencies=False,
-        raise_on_error=raise_on_error,
-    )
-
-
-def materialize_research_backtest_assets(
-    *,
-    operation: str | None = None,
-    refresh_admission: Mapping[str, object] | None = None,
-    canonical_output_dir: Path,
-    research_output_dir: Path | None = None,
-    materialized_output_dir: Path | None = None,
-    results_output_dir: Path | None = None,
-    campaign_id: str = "camp_research_route",
-    campaign_run_id: str = "crun_research_route",
-    dataset_version: str,
-    dataset_name: str = "research-backtest",
-    universe_id: str = "moex-futures",
-    timeframes: Sequence[str],
-    base_timeframe: str = "",
-    start_ts: str = "",
-    end_ts: str = "",
-    warmup_bars: int = DEFAULT_RESEARCH_DATA_PREP_WARMUP_BARS,
-    split_method: str = "holdout",
-    validation_plan: Mapping[str, object] | None = None,
-    series_mode: str = "contract",
-    continuous_front_policy: dict[str, object] | None = None,
-    calendar_roll_schedule: dict[str, object] | None = None,
-    dataset_contract_ids: Sequence[str] = (),
-    dataset_instrument_ids: Sequence[str] = (),
-    spark_master: str = "",
-    indicator_set_version: str = "indicators-v1",
-    indicator_profile_version: str = "core_v1",
-    derived_indicator_set_version: str = DEFAULT_DERIVED_INDICATOR_SET_VERSION,
-    derived_indicator_profile_version: str = "core_v1",
-    volume_profile_raw_1m_table_path: str | Path | None = None,
-    volume_profile_tick_size_by_instrument: Mapping[str, float] | None = None,
-    continuous_front_indicator_qc_mode: str = "hot_path",
-    continuous_front_indicator_sidecar_materialization_mode: str = "auto",
-    code_version: str = "research-backtest-orchestration",
-    strategy_space: dict[str, object] | None = None,
-    combination_count: int = 1,
-    param_batch_size: int = 25,
-    series_batch_size: int = 4,
-    backtest_timeframe: str = "",
-    backtest_contract_ids: Sequence[str] = (),
-    backtest_instrument_ids: Sequence[str] = (),
-    fees_bps: float = 0.0,
-    slippage_bps: float = 0.0,
-    allow_short: bool = True,
-    window_count: int = 1,
-    sizing_mode: str = SIZING_MODE_RISK_PER_TRADE,
-    risk_per_trade_pct: float = 0.01,
-    max_contracts: int | None = None,
-    max_margin_fraction: float | None = 1.0,
-    commission_per_contract: float = 0.0,
-    slippage_ticks: float = 0.0,
-    ranking_policy_id: str = DEFAULT_RANKING_POLICY_ID,
-    ranking_metric_order: Sequence[str] = DEFAULT_RANKING_METRIC_ORDER,
-    require_out_of_sample_pass: bool = True,
-    min_trade_count: int = DEFAULT_RANKING_MIN_TRADE_COUNT,
-    min_trade_count_per_fold: int = DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
-    min_fold_count: int = DEFAULT_RANKING_MIN_FOLD_COUNT,
-    max_drawdown_cap: float = DEFAULT_RANKING_MAX_DRAWDOWN_CAP,
-    min_positive_fold_ratio: float = DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
-    stress_slippage_bps: float = DEFAULT_RANKING_STRESS_SLIPPAGE_BPS,
-    min_parameter_stability: float = DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
-    min_slippage_score: float = DEFAULT_RANKING_MIN_SLIPPAGE_SCORE,
-    selection_policy: str = "top_robust_per_series",
-    max_candidates_per_partition: int = 1,
-    min_robust_score: float = 0.55,
-    decision_lag_bars_max: int = 1,
-    reuse_existing_materialization: bool = False,
-    selection: Sequence[str] | None = None,
-    raise_on_error: bool = True,
-) -> dict[str, object]:
-    return _materialize_research_assets(
-        operation=operation,
-        refresh_admission=refresh_admission,
-        canonical_output_dir=canonical_output_dir,
-        research_output_dir=research_output_dir,
-        materialized_output_dir=materialized_output_dir,
-        results_output_dir=results_output_dir,
-        campaign_id=campaign_id,
-        campaign_run_id=campaign_run_id,
-        dataset_version=dataset_version,
-        dataset_name=dataset_name,
-        universe_id=universe_id,
-        timeframes=timeframes,
-        base_timeframe=base_timeframe,
-        start_ts=start_ts,
-        end_ts=end_ts,
-        warmup_bars=warmup_bars,
-        split_method=split_method,
-        validation_plan=validation_plan,
-        series_mode=series_mode,
-        continuous_front_policy=continuous_front_policy,
-        calendar_roll_schedule=calendar_roll_schedule,
-        dataset_contract_ids=dataset_contract_ids,
-        dataset_instrument_ids=dataset_instrument_ids,
-        spark_master=spark_master,
-        default_assets=RESEARCH_BACKTEST_ASSETS,
-        allowed_assets=RESEARCH_BACKTEST_ASSETS,
-        selection=selection,
-        indicator_set_version=indicator_set_version,
-        indicator_profile_version=indicator_profile_version,
-        derived_indicator_set_version=derived_indicator_set_version,
-        derived_indicator_profile_version=derived_indicator_profile_version,
-        volume_profile_raw_1m_table_path=volume_profile_raw_1m_table_path,
-        volume_profile_tick_size_by_instrument=volume_profile_tick_size_by_instrument,
-        continuous_front_indicator_qc_mode=continuous_front_indicator_qc_mode,
-        continuous_front_indicator_sidecar_materialization_mode=(
-            continuous_front_indicator_sidecar_materialization_mode
-        ),
-        code_version=code_version,
-        strategy_space=strategy_space,
-        combination_count=combination_count,
-        param_batch_size=param_batch_size,
-        series_batch_size=series_batch_size,
-        backtest_timeframe=backtest_timeframe,
-        backtest_contract_ids=backtest_contract_ids,
-        backtest_instrument_ids=backtest_instrument_ids,
-        fees_bps=fees_bps,
-        slippage_bps=slippage_bps,
-        allow_short=allow_short,
-        window_count=window_count,
-        sizing_mode=sizing_mode,
-        risk_per_trade_pct=risk_per_trade_pct,
-        max_contracts=max_contracts,
-        max_margin_fraction=max_margin_fraction,
-        commission_per_contract=commission_per_contract,
-        slippage_ticks=slippage_ticks,
-        ranking_policy_id=ranking_policy_id,
-        ranking_metric_order=ranking_metric_order,
-        require_out_of_sample_pass=require_out_of_sample_pass,
-        min_trade_count=min_trade_count,
-        min_trade_count_per_fold=min_trade_count_per_fold,
-        min_fold_count=min_fold_count,
-        max_drawdown_cap=max_drawdown_cap,
-        min_positive_fold_ratio=min_positive_fold_ratio,
-        stress_slippage_bps=stress_slippage_bps,
-        min_parameter_stability=min_parameter_stability,
-        min_slippage_score=min_slippage_score,
-        selection_policy=selection_policy,
-        max_candidates_per_partition=max_candidates_per_partition,
-        min_robust_score=min_robust_score,
-        decision_lag_bars_max=decision_lag_bars_max,
-        reuse_existing_materialization=reuse_existing_materialization,
-        expand_dependencies=not reuse_existing_materialization,
-        raise_on_error=raise_on_error,
-    )
-
-
-def materialize_research_projection_assets(
-    *,
-    operation: str | None = None,
-    refresh_admission: Mapping[str, object] | None = None,
-    canonical_output_dir: Path,
-    research_output_dir: Path | None = None,
-    materialized_output_dir: Path | None = None,
-    results_output_dir: Path | None = None,
-    campaign_id: str = "camp_research_route",
-    campaign_run_id: str = "crun_research_route",
-    dataset_version: str,
-    dataset_name: str = "research-projection",
-    universe_id: str = "moex-futures",
-    timeframes: Sequence[str],
-    base_timeframe: str = "",
-    start_ts: str = "",
-    end_ts: str = "",
-    warmup_bars: int = DEFAULT_RESEARCH_DATA_PREP_WARMUP_BARS,
-    split_method: str = "holdout",
-    validation_plan: Mapping[str, object] | None = None,
-    series_mode: str = "contract",
-    continuous_front_policy: dict[str, object] | None = None,
-    calendar_roll_schedule: dict[str, object] | None = None,
-    dataset_contract_ids: Sequence[str] = (),
-    dataset_instrument_ids: Sequence[str] = (),
-    spark_master: str = "",
-    indicator_set_version: str = "indicators-v1",
-    indicator_profile_version: str = "core_v1",
-    derived_indicator_set_version: str = DEFAULT_DERIVED_INDICATOR_SET_VERSION,
-    derived_indicator_profile_version: str = "core_v1",
-    volume_profile_raw_1m_table_path: str | Path | None = None,
-    volume_profile_tick_size_by_instrument: Mapping[str, float] | None = None,
-    continuous_front_indicator_qc_mode: str = "hot_path",
-    continuous_front_indicator_sidecar_materialization_mode: str = "auto",
-    code_version: str = "research-projection-orchestration",
-    strategy_space: dict[str, object] | None = None,
-    combination_count: int = 1,
-    param_batch_size: int = 25,
-    series_batch_size: int = 4,
-    backtest_timeframe: str = "",
-    backtest_contract_ids: Sequence[str] = (),
-    backtest_instrument_ids: Sequence[str] = (),
-    fees_bps: float = 0.0,
-    slippage_bps: float = 0.0,
-    allow_short: bool = True,
-    window_count: int = 1,
-    sizing_mode: str = SIZING_MODE_RISK_PER_TRADE,
-    risk_per_trade_pct: float = 0.01,
-    max_contracts: int | None = None,
-    max_margin_fraction: float | None = 1.0,
-    commission_per_contract: float = 0.0,
-    slippage_ticks: float = 0.0,
-    ranking_policy_id: str = DEFAULT_RANKING_POLICY_ID,
-    ranking_metric_order: Sequence[str] = DEFAULT_RANKING_METRIC_ORDER,
-    selection_policy: str = "top_robust_per_series",
-    max_candidates_per_partition: int = 1,
-    min_robust_score: float = 0.55,
-    decision_lag_bars_max: int = 1,
-    require_out_of_sample_pass: bool = True,
-    min_trade_count: int = DEFAULT_RANKING_MIN_TRADE_COUNT,
-    min_trade_count_per_fold: int = DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
-    min_fold_count: int = DEFAULT_RANKING_MIN_FOLD_COUNT,
-    max_drawdown_cap: float = DEFAULT_RANKING_MAX_DRAWDOWN_CAP,
-    min_positive_fold_ratio: float = DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
-    stress_slippage_bps: float = DEFAULT_RANKING_STRESS_SLIPPAGE_BPS,
-    min_parameter_stability: float = DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
-    min_slippage_score: float = DEFAULT_RANKING_MIN_SLIPPAGE_SCORE,
-    reuse_existing_materialization: bool = False,
-    selection: Sequence[str] | None = None,
-    raise_on_error: bool = True,
-) -> dict[str, object]:
-    return _materialize_research_assets(
-        operation=operation,
-        refresh_admission=refresh_admission,
-        canonical_output_dir=canonical_output_dir,
-        research_output_dir=research_output_dir,
-        materialized_output_dir=materialized_output_dir,
-        results_output_dir=results_output_dir,
-        campaign_id=campaign_id,
-        campaign_run_id=campaign_run_id,
-        dataset_version=dataset_version,
-        dataset_name=dataset_name,
-        universe_id=universe_id,
-        timeframes=timeframes,
-        base_timeframe=base_timeframe,
-        start_ts=start_ts,
-        end_ts=end_ts,
-        warmup_bars=warmup_bars,
-        split_method=split_method,
-        validation_plan=validation_plan,
-        series_mode=series_mode,
-        continuous_front_policy=continuous_front_policy,
-        calendar_roll_schedule=calendar_roll_schedule,
-        dataset_contract_ids=dataset_contract_ids,
-        dataset_instrument_ids=dataset_instrument_ids,
-        spark_master=spark_master,
-        default_assets=RESEARCH_PROJECTION_ASSETS,
-        allowed_assets=RESEARCH_PROJECTION_ASSETS,
-        selection=selection,
-        indicator_set_version=indicator_set_version,
-        indicator_profile_version=indicator_profile_version,
-        derived_indicator_set_version=derived_indicator_set_version,
-        derived_indicator_profile_version=derived_indicator_profile_version,
-        volume_profile_raw_1m_table_path=volume_profile_raw_1m_table_path,
-        volume_profile_tick_size_by_instrument=volume_profile_tick_size_by_instrument,
-        continuous_front_indicator_qc_mode=continuous_front_indicator_qc_mode,
-        continuous_front_indicator_sidecar_materialization_mode=(
-            continuous_front_indicator_sidecar_materialization_mode
-        ),
-        code_version=code_version,
-        strategy_space=strategy_space,
-        combination_count=combination_count,
-        param_batch_size=param_batch_size,
-        series_batch_size=series_batch_size,
-        backtest_timeframe=backtest_timeframe,
-        backtest_contract_ids=backtest_contract_ids,
-        backtest_instrument_ids=backtest_instrument_ids,
-        fees_bps=fees_bps,
-        slippage_bps=slippage_bps,
-        allow_short=allow_short,
-        window_count=window_count,
-        sizing_mode=sizing_mode,
-        risk_per_trade_pct=risk_per_trade_pct,
-        max_contracts=max_contracts,
-        max_margin_fraction=max_margin_fraction,
-        commission_per_contract=commission_per_contract,
-        slippage_ticks=slippage_ticks,
-        ranking_policy_id=ranking_policy_id,
-        ranking_metric_order=ranking_metric_order,
-        selection_policy=selection_policy,
-        max_candidates_per_partition=max_candidates_per_partition,
-        min_robust_score=min_robust_score,
-        decision_lag_bars_max=decision_lag_bars_max,
-        require_out_of_sample_pass=require_out_of_sample_pass,
-        min_trade_count=min_trade_count,
-        min_trade_count_per_fold=min_trade_count_per_fold,
-        min_fold_count=min_fold_count,
-        max_drawdown_cap=max_drawdown_cap,
-        min_positive_fold_ratio=min_positive_fold_ratio,
-        stress_slippage_bps=stress_slippage_bps,
-        min_parameter_stability=min_parameter_stability,
-        min_slippage_score=min_slippage_score,
-        reuse_existing_materialization=reuse_existing_materialization,
-        expand_dependencies=not reuse_existing_materialization,
         raise_on_error=raise_on_error,
     )

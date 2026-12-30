@@ -18,7 +18,6 @@ from trading_advisor_3000.product_plane.research.backtests.results import (
     results_store_contract,
 )
 from trading_advisor_3000.product_plane.research.datasets import ContinuousFrontPolicy
-from trading_advisor_3000.product_plane.research.registry_store import research_registry_root
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -121,36 +120,6 @@ def _seed_reusable_materialization(
         )
 
 
-def _stub_prepare_strategy_space(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _fake_prepare_strategy_space(**_: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            strategy_space_id="space-v1",
-            family_search_specs=[
-                SimpleNamespace(
-                    to_dict=lambda: {
-                        "search_spec_version": "search-spec-v1",
-                        "family_key": "ma_cross",
-                        "template_key": "tmpl-ma",
-                        "strategy_version_label": "test",
-                        "intent": "test strategy",
-                        "allowed_clock_profiles": ["regular"],
-                        "allowed_market_states": ["any"],
-                        "required_price_inputs": ["close"],
-                        "required_materialized_indicators": [],
-                        "required_materialized_derived": [],
-                        "signal_surface_key": "ma_cross",
-                        "signal_surface_mode": "entries_exits",
-                        "parameter_mode": "product",
-                        "parameter_space": {"fast": [3], "slow": [9]},
-                    },
-                    search_spec=SimpleNamespace(parameter_space={"fast": [3], "slow": [9]}),
-                )
-            ],
-        )
-
-    monkeypatch.setattr(research_assets, "prepare_strategy_space", _fake_prepare_strategy_space)
-
-
 def test_normalize_campaign_accepts_optuna_strategy_optimizer(tmp_path: Path) -> None:
     payload = _campaign_payload(tmp_path, target_stage="backtest")
     strategy_space = dict(payload["strategy_space"])  # type: ignore[arg-type]
@@ -251,32 +220,15 @@ def test_campaign_routes_continuous_front_indicator_execution_modes(tmp_path: Pa
     assert common["spark_master"] == "local[4]"
 
 
-def test_campaign_common_kwargs_match_backtest_and_projection_asset_helpers(
-    tmp_path: Path,
-) -> None:
-    payload = _campaign_payload(tmp_path, target_stage="backtest")
-    execution = dict(payload["execution"])  # type: ignore[arg-type]
-    execution["continuous_front_indicator_qc_mode"] = "audit"
-    execution["continuous_front_indicator_sidecar_materialization_mode"] = "spark"
-    execution["spark_master"] = "local[4]"
-    payload["execution"] = execution
-
-    normalized = campaigns.normalize_campaign_config(repo_root=ROOT, raw=payload)
-    common = campaigns._dagster_common_kwargs(  # type: ignore[attr-defined]
-        normalized_config=normalized,
-        materialized_root=tmp_path / "materialized",
-        results_root=tmp_path / "results",
-        reuse_existing_materialization=False,
-        campaign_id="campaign",
-        campaign_run_id="run",
-    )
-
-    for helper in (
-        research_assets.materialize_research_backtest_assets,
-        research_assets.materialize_research_projection_assets,
-    ):
-        helper_params = set(inspect.signature(helper).parameters)
-        assert sorted(set(common) - helper_params) == []
+def test_backtest_cannot_be_submitted_to_data_prep(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="not compatible"):
+        research_assets.build_research_campaign_run_config(
+            operation="rebuild",
+            campaign_config=_campaign_payload(tmp_path, target_stage="backtest"),
+            repo_root=ROOT,
+            dagster_job_name=research_assets.RESEARCH_DATA_PREP_JOB_NAME,
+        )
+    assert not (tmp_path / "runs").exists()
 
 
 def test_campaign_rejects_python_continuous_front_sidecar_mode(tmp_path: Path) -> None:
@@ -313,153 +265,6 @@ def test_normalize_campaign_builds_default_nested_validation_plan(tmp_path: Path
     assert {
         row["optimizer_visible"] for row in plan["windows"] if row["fold_role"] == "confirmation"
     } == {False}
-
-
-def _mock_report(
-    *, materialized_root: Path, results_root: Path, target_stage: str
-) -> dict[str, object]:
-    registry_root = research_registry_root(materialized_root=materialized_root)
-    output_paths = {
-        "continuous_front_bars": (materialized_root / "continuous_front_bars.delta").as_posix(),
-        "continuous_front_roll_events": (
-            materialized_root / "continuous_front_roll_events.delta"
-        ).as_posix(),
-        "continuous_front_adjustment_ladder": (
-            materialized_root / "continuous_front_adjustment_ladder.delta"
-        ).as_posix(),
-        "continuous_front_qc_report": (
-            materialized_root / "continuous_front_qc_report.delta"
-        ).as_posix(),
-        "research_datasets": (materialized_root / "research_datasets.delta").as_posix(),
-        "research_instrument_tree": (
-            materialized_root / "research_instrument_tree.delta"
-        ).as_posix(),
-        "research_bar_views": (materialized_root / "research_bar_views.delta").as_posix(),
-        "research_indicator_frames": (
-            materialized_root / "research_indicator_frames.delta"
-        ).as_posix(),
-        "research_derived_indicator_frames": (
-            materialized_root / "research_derived_indicator_frames.delta"
-        ).as_posix(),
-        "research_strategy_families": (
-            registry_root / "research_strategy_families.delta"
-        ).as_posix(),
-        "research_strategy_templates": (
-            registry_root / "research_strategy_templates.delta"
-        ).as_posix(),
-        "research_strategy_template_modules": (
-            registry_root / "research_strategy_template_modules.delta"
-        ).as_posix(),
-        "research_strategy_search_specs": (
-            results_root / "research_strategy_search_specs.delta"
-        ).as_posix(),
-        "research_vbt_search_runs": (results_root / "research_vbt_search_runs.delta").as_posix(),
-        "research_optimizer_studies": (
-            results_root / "research_optimizer_studies.delta"
-        ).as_posix(),
-        "research_optimizer_trials": (results_root / "research_optimizer_trials.delta").as_posix(),
-        "research_vbt_param_results": (
-            results_root / "research_vbt_param_results.delta"
-        ).as_posix(),
-        "research_vbt_param_gate_events": (
-            results_root / "research_vbt_param_gate_events.delta"
-        ).as_posix(),
-        "research_vbt_ephemeral_indicator_cache": (
-            results_root / "research_vbt_ephemeral_indicator_cache.delta"
-        ).as_posix(),
-        "research_strategy_promotion_events": (
-            results_root / "research_strategy_promotion_events.delta"
-        ).as_posix(),
-        "research_backtest_batches": (results_root / "research_backtest_batches.delta").as_posix(),
-        "research_strategy_rankings": (
-            results_root / "research_strategy_rankings.delta"
-        ).as_posix(),
-        "research_strategy_evaluation_profiles": (
-            results_root / "research_strategy_evaluation_profiles.delta"
-        ).as_posix(),
-        "research_signal_candidates": (
-            results_root / "research_signal_candidates.delta"
-        ).as_posix(),
-    }
-    if target_stage == "data_prep":
-        selected_assets = list(campaigns.DATA_PREP_TABLES)
-        materialized_assets = list(selected_assets)
-    elif target_stage == "backtest":
-        selected_assets = [
-            "research_backtest_batches",
-            "research_strategy_rankings",
-            "research_strategy_evaluation_profiles",
-        ]
-        materialized_assets = [
-            "continuous_front_bars",
-            "continuous_front_roll_events",
-            "continuous_front_adjustment_ladder",
-            "continuous_front_qc_report",
-            "research_datasets",
-            "research_instrument_tree",
-            "research_bar_views",
-            "research_indicator_frames",
-            "research_derived_indicator_frames",
-            "research_strategy_families",
-            "research_strategy_templates",
-            "research_strategy_template_modules",
-            "research_strategy_search_specs",
-            "research_vbt_search_runs",
-            "research_optimizer_studies",
-            "research_optimizer_trials",
-            "research_vbt_param_results",
-            "research_vbt_param_gate_events",
-            "research_vbt_ephemeral_indicator_cache",
-            "research_strategy_promotion_events",
-            "research_backtest_batches",
-            "research_strategy_rankings",
-            "research_strategy_evaluation_profiles",
-        ]
-    else:
-        selected_assets = ["research_signal_candidates"]
-        materialized_assets = [
-            "continuous_front_bars",
-            "continuous_front_roll_events",
-            "continuous_front_adjustment_ladder",
-            "continuous_front_qc_report",
-            "research_datasets",
-            "research_instrument_tree",
-            "research_bar_views",
-            "research_indicator_frames",
-            "research_derived_indicator_frames",
-            "research_strategy_families",
-            "research_strategy_templates",
-            "research_strategy_template_modules",
-            "research_strategy_search_specs",
-            "research_vbt_search_runs",
-            "research_optimizer_studies",
-            "research_optimizer_trials",
-            "research_vbt_param_results",
-            "research_vbt_param_gate_events",
-            "research_vbt_ephemeral_indicator_cache",
-            "research_strategy_promotion_events",
-            "research_strategy_rankings",
-            "research_strategy_evaluation_profiles",
-            "research_signal_candidates",
-        ]
-    return {
-        "success": True,
-        "strategy_space_id": "sspace_test",
-        "selected_assets": selected_assets,
-        "materialized_assets": materialized_assets,
-        "output_paths": output_paths,
-        "rows_by_table": {name: 1 for name in materialized_assets},
-    }
-
-
-def _passed_contract_validation() -> dict[str, object]:
-    return {
-        "status": "passed",
-        "validated_tables": [],
-        "warnings": [],
-        "errors": [],
-        "row_counts": {},
-    }
 
 
 def test_public_data_prep_summary_validates_actual_physical_tables_and_total_counts(
@@ -703,11 +508,12 @@ def test_materialization_lock_records_continuous_front_policy(tmp_path: Path) ->
         normalized_config=normalized,
         campaign_id="camp_lock",
         campaign_run_id="crun_lock",
-        report=_mock_report(
-            materialized_root=materialized_root,
-            results_root=tmp_path / "results-lock",
-            target_stage="data_prep",
-        ),
+        report={
+            "output_paths": {
+                name: (materialized_root / f"{name}.delta").as_posix()
+                for name in campaigns.DATA_PREP_TABLES
+            }
+        },
     )
 
     lock = _load_json(materialized_root / campaigns.MATERIALIZATION_LOCK_FILENAME)
@@ -767,13 +573,11 @@ def test_dispatch_campaign_route_is_removed() -> None:
 )
 def test_campaign_run_config_reuse_decision_respects_force_flag(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     force_rematerialize: bool,
     expected_reuse: bool,
 ) -> None:
-    _stub_prepare_strategy_space(monkeypatch)
     payload = _campaign_payload(
-        tmp_path, target_stage="backtest", force_rematerialize=force_rematerialize
+        tmp_path, target_stage="data_prep", force_rematerialize=force_rematerialize
     )
     normalized = campaigns.normalize_campaign_config(repo_root=ROOT, raw=payload)
     materialization_key = campaigns.build_materialization_key(normalized)
@@ -781,26 +585,28 @@ def test_campaign_run_config_reuse_decision_respects_force_flag(
     _seed_reusable_materialization(materialized_root, materialization_key=materialization_key)
 
     run_config = research_assets.build_research_campaign_run_config(
+        operation="rebuild",
         campaign_config=payload,
         repo_root=ROOT,
-        dagster_job_name=research_assets.RESEARCH_BACKTEST_JOB_NAME,
+        dagster_job_name=research_assets.RESEARCH_DATA_PREP_JOB_NAME,
     )
-    backtest_config = run_config["ops"]["research_backtest_batches"]["config"]
+    prep_config = run_config["ops"]["research_datasets"]["config"]
 
-    assert backtest_config["reuse_existing_materialization"] is expected_reuse
-    assert backtest_config["min_fold_count"] == 2
-    assert backtest_config["materialized_output_dir"] == materialized_root.as_posix()
+    assert prep_config["reuse_existing_materialization"] is expected_reuse
+    assert "start_strategy_cascade" not in prep_config
+    assert prep_config["materialized_output_dir"] == materialized_root.as_posix()
 
 
 def test_campaign_run_config_rejects_invalid_config(tmp_path: Path) -> None:
-    payload = _campaign_payload(tmp_path, target_stage="backtest")
+    payload = _campaign_payload(tmp_path, target_stage="data_prep")
     del payload["dataset"]["base_timeframe"]  # type: ignore[index]
 
     with pytest.raises(SchemaValidationError):
         research_assets.build_research_campaign_run_config(
+            operation="rebuild",
             campaign_config=payload,
             repo_root=ROOT,
-            dagster_job_name=research_assets.RESEARCH_BACKTEST_JOB_NAME,
+            dagster_job_name=research_assets.RESEARCH_DATA_PREP_JOB_NAME,
         )
 
 
@@ -1082,28 +888,29 @@ def test_result_digest_records_forced_data_prep_proof(tmp_path: Path) -> None:
 def test_dagster_failure_summary_writer_persists_failed_campaign_artifacts(
     tmp_path: Path,
 ) -> None:
-    payload = _campaign_payload(tmp_path, target_stage="backtest")
+    payload = _campaign_payload(tmp_path, target_stage="data_prep")
     normalized = campaigns.normalize_campaign_config(repo_root=ROOT, raw=payload)
     _seed_reusable_materialization(
         Path(str(normalized["materialized_root"])),
         materialization_key=campaigns.build_materialization_key(normalized),
     )
     run_config = research_assets.build_research_campaign_run_config(
+        operation="rebuild",
         campaign_config=payload,
         repo_root=ROOT,
-        dagster_job_name=research_assets.RESEARCH_BACKTEST_JOB_NAME,
+        dagster_job_name=research_assets.RESEARCH_DATA_PREP_JOB_NAME,
         run_id="failed-dagster-run",
     )
 
     wrote = research_assets._write_failed_research_campaign_summary(  # type: ignore[attr-defined]
         run_config=run_config,
-        dagster_job_name=research_assets.RESEARCH_BACKTEST_JOB_NAME,
+        dagster_job_name=research_assets.RESEARCH_DATA_PREP_JOB_NAME,
         dagster_run_id="dagster-run-id",
     )
     context_config = run_config["ops"]["research_campaign_context"]["config"]
     campaign_context = research_assets._build_research_campaign_context_payload(  # type: ignore[attr-defined]
         context_config=context_config,
-        dagster_job_name=research_assets.RESEARCH_BACKTEST_JOB_NAME,
+        dagster_job_name=research_assets.RESEARCH_DATA_PREP_JOB_NAME,
         dagster_run_id="dagster-run-id",
         write_start_artifacts=False,
     )

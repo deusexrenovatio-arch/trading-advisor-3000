@@ -26,24 +26,16 @@ from trading_advisor_3000.dagster_defs import (
     MOEX_RESEARCH_BAR_REBUILD_JOB_NAME,
     MOEX_RESEARCH_INDICATOR_SIDECAR_ASSETS,
     MOEX_RESEARCH_INDICATOR_SIDECAR_JOB_NAME,
-    RESEARCH_BACKTEST_AFTER_STRATEGY_REGISTRY_SENSOR_NAME,
-    RESEARCH_BACKTEST_JOB_NAME,
     RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME,
     RESEARCH_DATA_PREP_AFTER_MOEX_CF_CATCH_UP_SENSOR_NAME,
     RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME,
     RESEARCH_DATA_PREP_ASSETS,
     RESEARCH_DATA_PREP_JOB_NAME,
-    RESEARCH_PROJECTION_AFTER_BACKTEST_SENSOR_NAME,
-    RESEARCH_PROJECTION_JOB_NAME,
-    RESEARCH_STRATEGY_REGISTRY_AFTER_DATA_PREP_SENSOR_NAME,
     STRATEGY_REGISTRY_REFRESH_ASSETS,
     STRATEGY_REGISTRY_REFRESH_JOB_NAME,
     build_research_data_prep_run_config,
     build_research_definitions,
-    materialize_research_backtest_assets,
     materialize_research_data_prep_assets,
-    materialize_research_projection_assets,
-    materialize_strategy_registry_refresh_assets,
     research_assets,
 )
 from trading_advisor_3000.product_plane.data_plane import run_sample_backfill
@@ -75,10 +67,6 @@ from trading_advisor_3000.product_plane.research.derived_indicators import (
     load_derived_indicator_frames,
 )
 from trading_advisor_3000.product_plane.research.indicators import load_indicator_frames
-from trading_advisor_3000.product_plane.research.registry_store import research_registry_root
-from trading_advisor_3000.product_plane.research.strategies.compiler_bridge import (
-    REQUIRED_STG02_ADAPTER_KEYS,
-)
 from trading_advisor_3000.spark_jobs.research_bar_views_job import (
     run_research_bar_views_spark_job,
 )
@@ -1088,80 +1076,6 @@ def test_research_data_prep_reuse_does_not_reload_full_frames(tmp_path: Path, mo
     assert reuse_report["rows_by_table"]["research_derived_indicator_frames"] == 2
 
 
-@requires_spark_delta_runtime
-def test_strategy_registry_refresh_is_separate_from_research_data_prep(tmp_path: Path) -> None:
-    canonical_dir = tmp_path / "canonical-strategy"
-    run_sample_backfill(
-        source_path=RAW_FIXTURE,
-        output_dir=canonical_dir,
-        whitelist_contracts={"BR-6.26", "Si-6.26"},
-    )
-    _write_contract_economics_fixture(canonical_dir)
-
-    dagster_dir = tmp_path / "dagster-strategy"
-    materialize_research_data_prep_assets(
-        operation="rebuild",
-        canonical_output_dir=canonical_dir,
-        research_output_dir=dagster_dir,
-        dataset_version="dagster-strategy-v1",
-        timeframes=("15m",),
-        indicator_set_version="indicators-v1",
-        indicator_profile_version="core_v1",
-    )
-    from trading_advisor_3000.product_plane.data_plane.delta_runtime import delta_table_version
-
-    data_names = (
-        "continuous_front_bars",
-        "research_bar_views",
-        "research_indicator_frames",
-        "research_derived_indicator_frames",
-    )
-    versions = {name: delta_table_version(dagster_dir / f"{name}.delta") for name in data_names}
-    for selection in (
-        None,
-        ("research_strategy_templates",),
-        ("research_strategy_template_modules",),
-    ):
-        registry_report = materialize_strategy_registry_refresh_assets(
-            selection=selection,
-            canonical_output_dir=canonical_dir,
-            research_output_dir=dagster_dir,
-            dataset_version="dagster-strategy-v1",
-            timeframes=("15m",),
-            indicator_set_version="indicators-v1",
-            indicator_profile_version="core_v1",
-        )
-
-        assert registry_report["success"] is True
-        assert {
-            name: delta_table_version(dagster_dir / f"{name}.delta") for name in data_names
-        } == versions
-        assert set(registry_report["selected_assets"]) == set(
-            selection or STRATEGY_REGISTRY_REFRESH_ASSETS
-        )
-        assert "research_datasets" in registry_report["materialized_assets"]
-        assert not set(registry_report["materialized_assets"]).intersection(
-            {
-                "continuous_front_bars",
-                "research_indicator_frames",
-                "research_derived_indicator_frames",
-            }
-        )
-    assert "research_feature_frames" not in registry_report["materialized_assets"]
-    assert registry_report["rows_by_table"]["research_strategy_families"] == len(
-        REQUIRED_STG02_ADAPTER_KEYS
-    )
-    assert registry_report["rows_by_table"]["research_strategy_templates"] == len(
-        REQUIRED_STG02_ADAPTER_KEYS
-    )
-    assert registry_report["rows_by_table"]["research_strategy_template_modules"] >= len(
-        REQUIRED_STG02_ADAPTER_KEYS
-    )
-    registry_root = research_registry_root(canonical_output_dir=canonical_dir)
-    family_rows = read_delta_table_rows(registry_root / "research_strategy_families.delta")
-    assert {str(row["family_key"]) for row in family_rows} == set(REQUIRED_STG02_ADAPTER_KEYS)
-
-
 def test_research_definitions_expose_isolated_data_layer_jobs_without_moex_success_sensor(
     tmp_path: Path,
 ) -> None:
@@ -1192,9 +1106,6 @@ def test_research_definitions_expose_isolated_data_layer_jobs_without_moex_succe
     assert RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME not in isolated_sensor_names
     assert RESEARCH_DATA_PREP_AFTER_MOEX_CF_CATCH_UP_SENSOR_NAME not in isolated_sensor_names
     assert MOEX_HISTORICAL_DATA_REBUILD_RESEARCH_PREP_SENSOR_NAME not in isolated_sensor_names
-    assert RESEARCH_STRATEGY_REGISTRY_AFTER_DATA_PREP_SENSOR_NAME not in isolated_sensor_names
-    assert RESEARCH_BACKTEST_AFTER_STRATEGY_REGISTRY_SENSOR_NAME not in isolated_sensor_names
-    assert RESEARCH_PROJECTION_AFTER_BACKTEST_SENSOR_NAME not in isolated_sensor_names
     assert RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME in isolated_sensor_names
 
     run_config = build_research_data_prep_run_config(
@@ -1341,114 +1252,24 @@ def test_cf_success_without_admission_blocks_research_handoff(tmp_path):
     assert result.skip_message.startswith("BLOCKED: refresh admission required")
 
 
-def test_research_downstream_cascade_sensors_forward_dataset_context(tmp_path: Path) -> None:
-    data_only_run_config = build_research_data_prep_run_config(
+def test_data_prep_cannot_dispatch_a_strategy_writer(tmp_path: Path) -> None:
+    config = build_research_data_prep_run_config(
         operation="rebuild",
         canonical_output_dir=tmp_path / "canonical",
         materialized_output_dir=tmp_path / "materialized",
         results_output_dir=tmp_path / "results",
         dataset_version="cascade-data-v1",
         timeframes=("15m",),
-        series_mode="continuous_front",
     )
-    data_only_context = SimpleNamespace(
-        dagster_run=SimpleNamespace(
-            run_id="data-only-prep-run-1",
-            run_config=data_only_run_config,
-            tags={},
-        )
-    )
-
-    assert (
-        research_assets.strategy_registry_refresh_after_research_data_prep_sensor._run_status_sensor_fn(
-            data_only_context
-        )
-        is None
-    )
-
-    prep_run_config = build_research_data_prep_run_config(
-        operation="rebuild",
-        canonical_output_dir=tmp_path / "canonical",
-        materialized_output_dir=tmp_path / "materialized",
-        results_output_dir=tmp_path / "results",
-        dataset_version="cascade-data-v1",
-        timeframes=("15m",),
-        series_mode="continuous_front",
-        start_strategy_cascade=True,
-    )
-    prep_context = SimpleNamespace(
-        dagster_run=SimpleNamespace(
-            run_id="prep-run-1",
-            run_config=prep_run_config,
-            tags={},
-        )
-    )
-
-    registry_request = _single_sensor_run_request(
-        research_assets.strategy_registry_refresh_after_research_data_prep_sensor,
-        prep_context,
-    )
-
-    assert registry_request.run_key == f"{STRATEGY_REGISTRY_REFRESH_JOB_NAME}:prep-run-1"
-    assert registry_request.tags["ta3000/upstream_job"] == RESEARCH_DATA_PREP_JOB_NAME
-    assert registry_request.tags["ta3000/dataset_version"] == "cascade-data-v1"
-    assert registry_request.tags["ta3000/series_mode"] == "continuous_front"
-    registry_config = registry_request.run_config["ops"]["research_datasets"]["config"]
-    assert registry_config["dataset_version"] == "cascade-data-v1"
-    assert registry_config["campaign_run_id"] == "strategy_registry_after_prep-run-1"
-    assert registry_config["code_version"] == "strategy-registry-after-research-data-prep"
-    assert registry_config["start_strategy_cascade"] is True
-    assert registry_config["prepare_strategy_space"] is True
-
-    prepared_registry_config = research_assets._prepare_strategy_space_run_config(
-        registry_config,
-        campaign_id="test_regular_research_cascade",
-        campaign_run_id=str(registry_config["campaign_run_id"]),
-    )
-    assert str(prepared_registry_config["strategy_space_id"]).strip()
-    assert prepared_registry_config["search_specs"]
-    assert prepared_registry_config["combination_count"] > 0
-
-    registry_context = SimpleNamespace(
-        dagster_run=SimpleNamespace(
-            run_id="registry-run-1",
-            run_config=registry_request.run_config,
-            tags=registry_request.tags,
-        )
-    )
-    backtest_request = _single_sensor_run_request(
-        research_assets.research_backtest_after_strategy_registry_sensor,
-        registry_context,
-    )
-
-    assert backtest_request.run_key == f"{RESEARCH_BACKTEST_JOB_NAME}:registry-run-1"
-    assert set(backtest_request.run_config["ops"]) == {"research_backtest_batches"}
-    backtest_config = backtest_request.run_config["ops"]["research_backtest_batches"]["config"]
-    assert backtest_config["dataset_version"] == "cascade-data-v1"
-    assert backtest_config["reuse_existing_materialization"] is True
-    assert backtest_request.tags["ta3000/upstream_job"] == STRATEGY_REGISTRY_REFRESH_JOB_NAME
-    assert backtest_request.tags["ta3000/dataset_version"] == "cascade-data-v1"
-    assert backtest_request.tags["ta3000/series_mode"] == "continuous_front"
-
-    backtest_context = SimpleNamespace(
-        dagster_run=SimpleNamespace(
-            run_id="backtest-run-1",
-            run_config=backtest_request.run_config,
-            tags=backtest_request.tags,
-        )
-    )
-    projection_request = _single_sensor_run_request(
-        research_assets.research_projection_after_backtest_sensor,
-        backtest_context,
-    )
-
-    assert projection_request.run_key == f"{RESEARCH_PROJECTION_JOB_NAME}:backtest-run-1"
-    assert set(projection_request.run_config["ops"]) == {"research_signal_candidates"}
-    projection_config = projection_request.run_config["ops"]["research_signal_candidates"]["config"]
-    assert projection_config["dataset_version"] == "cascade-data-v1"
-    assert projection_config["reuse_existing_materialization"] is True
-    assert projection_request.tags["ta3000/upstream_job"] == RESEARCH_BACKTEST_JOB_NAME
-    assert projection_request.tags["ta3000/dataset_version"] == "cascade-data-v1"
+    for op in config["ops"].values():
+        assert "prepare_strategy_space" not in op["config"]
+        assert "start_strategy_cascade" not in op["config"]
+    for key in (
+        "research_strategy_registry",
+        "research_backtest_batches",
+        "research_signal_candidates",
+    ):
+        assert key not in config["ops"]
 
 
 def test_moex_data_rebuild_research_refresh_sensor_ignores_preview_and_research_only_profiles(
@@ -1519,7 +1340,9 @@ def test_moex_data_rebuild_research_refresh_sensor_ignores_preview_and_research_
     assert request.run_key == f"{RESEARCH_DATA_PREP_JOB_NAME}:promoted-rebuild-run-1"
     assert request.tags["ta3000/upstream_job"] == MOEX_DATA_REBUILD_JOB_NAME
     prep_config = request.run_config["ops"]["research_datasets"]["config"]
-    assert prep_config["start_strategy_cascade"] is True
+    assert "start_strategy_cascade" not in prep_config
+    campaign = request.run_config["ops"]["research_campaign_context"]["config"]["campaign_config"]
+    assert campaign["target_stage"] == "data_prep"
 
 
 def test_scheduled_research_refresh_uses_calendar_expiry_policy(monkeypatch) -> None:
@@ -1959,182 +1782,6 @@ def test_weekly_bar_usage_counts_daily_sessions_by_contract(tmp_path: Path) -> N
     assert rows[0]["contract_id"] == "BR-7.26"
     assert rows[0]["session_class"] == "partial_or_gap"
     assert rows[0]["bar_usage_profile"] == "incomplete"
-
-
-@requires_spark_delta_runtime
-def test_research_backtest_and_projection_jobs_materialize_research_flow(tmp_path: Path) -> None:
-    canonical_dir = tmp_path / "canonical-stage7"
-    _write_rich_stage7_canonical_context(canonical_dir)
-
-    dagster_dir = tmp_path / "dagster-stage7"
-    backtest_report = materialize_research_backtest_assets(
-        operation="rebuild",
-        canonical_output_dir=canonical_dir,
-        research_output_dir=dagster_dir,
-        dataset_version="dagster-stage7-v1",
-        timeframes=("15m",),
-        strategy_space={
-            "family_keys": ["ma_cross"],
-            "template_ids": [],
-            "exclude_template_manifest_hashes": [],
-            "max_parameter_combinations": 64,
-            "search_space_overrides": {},
-            "optimizer": {
-                "engine": "optuna",
-                "sampler": "tpe",
-                "seed": 11,
-                "n_trials": 3,
-                "objective": "robust_oos_trial_v1",
-                "direction": "maximize",
-                "top_k": 1,
-                "radius": 1,
-                "max_neighborhood_trials": 2,
-            },
-        },
-        combination_count=4,
-        param_batch_size=2,
-        series_batch_size=1,
-        backtest_timeframe="15m",
-        require_out_of_sample_pass=False,
-        min_trade_count=1,
-        min_trade_count_per_fold=1,
-        max_drawdown_cap=1.0,
-        min_positive_fold_ratio=0.0,
-        min_parameter_stability=0.0,
-        min_slippage_score=0.0,
-    )
-    assert backtest_report["success"] is True
-    assert set(backtest_report["selected_assets"]) == {
-        "research_strategy_search_specs",
-        "research_vbt_search_runs",
-        "research_optimizer_studies",
-        "research_optimizer_trials",
-        "research_vbt_param_results",
-        "research_vbt_param_gate_events",
-        "research_vbt_ephemeral_indicator_cache",
-        "research_strategy_promotion_events",
-        "research_optimizer_studies",
-        "research_optimizer_trials",
-        "research_backtest_batches",
-        "research_backtest_runs",
-        "research_strategy_stats",
-        "research_trade_records",
-        "research_order_records",
-        "research_drawdown_records",
-        "research_strategy_rankings",
-        "research_strategy_evaluation_profiles",
-    }
-    assert "research_datasets" in backtest_report["materialized_assets"]
-    assert "research_strategy_rankings" in backtest_report["materialized_assets"]
-    assert "research_strategy_evaluation_profiles" in backtest_report["materialized_assets"]
-    bars = read_delta_table_rows(
-        Path(backtest_report["output_paths"]["research_bar_views"]),
-        filters=[
-            ("dataset_version", "=", "dagster-stage7-v1"),
-            ("contour_id", "=", "native_tradable"),
-        ],
-    )
-    assert len(bars) == 120
-    for instrument, expected in (("BR", 11_500.0), ("Si", 18_000.0)):
-        margins = [
-            row["execution_margin_required_estimate"]
-            for row in bars
-            if row["instrument_id"] == instrument
-        ]
-        assert margins == [expected] * 60
-    assert backtest_report["rows_by_table"]["research_trade_records"] > 0
-    assert backtest_report["rows_by_table"]["research_order_records"] > 0
-    assert backtest_report["rows_by_table"]["research_strategy_search_specs"] > 0
-    assert backtest_report["rows_by_table"]["research_vbt_search_runs"] > 0
-    assert backtest_report["rows_by_table"]["research_optimizer_studies"] > 0
-    assert backtest_report["rows_by_table"]["research_optimizer_trials"] > 0
-    assert backtest_report["rows_by_table"]["research_vbt_param_results"] > 0
-    assert backtest_report["rows_by_table"]["research_vbt_param_gate_events"] > 0
-    assert "research_drawdown_records" in backtest_report["rows_by_table"]
-    assert backtest_report["rows_by_table"]["research_strategy_rankings"] > 0
-    assert backtest_report["rows_by_table"]["research_strategy_evaluation_profiles"] > 0
-    assert (
-        Path(backtest_report["output_paths"]["research_backtest_batches"]) / "_delta_log"
-    ).exists()
-    assert (
-        Path(backtest_report["output_paths"]["research_optimizer_studies"]) / "_delta_log"
-    ).exists()
-    assert (
-        Path(backtest_report["output_paths"]["research_optimizer_trials"]) / "_delta_log"
-    ).exists()
-    assert (
-        Path(backtest_report["output_paths"]["research_strategy_rankings"]) / "_delta_log"
-    ).exists()
-    assert (
-        Path(backtest_report["output_paths"]["research_strategy_evaluation_profiles"])
-        / "_delta_log"
-    ).exists()
-    assert read_delta_table_rows(Path(backtest_report["output_paths"]["research_backtest_runs"]))
-    optimizer_trials = read_delta_table_rows(
-        Path(backtest_report["output_paths"]["research_optimizer_trials"])
-    )
-    assert {row["trial_kind"] for row in optimizer_trials} >= {"optuna_trial"}
-    assert "neighborhood_probe" not in {row["trial_kind"] for row in optimizer_trials}
-    assert all(row["param_hash"] for row in optimizer_trials)
-    optimizer_components = [
-        json.loads(row["objective_components_json"])
-        if isinstance(row["objective_components_json"], str)
-        else row["objective_components_json"]
-        for row in optimizer_trials
-    ]
-    assert all(
-        row["signal_generator"] == "vectorbt.SignalFactory.from_choice_func"
-        for row in optimizer_components
-    )
-    assert read_delta_table_rows(
-        Path(backtest_report["output_paths"]["research_strategy_rankings"])
-    )
-    assert read_delta_table_rows(
-        Path(backtest_report["output_paths"]["research_strategy_evaluation_profiles"])
-    )
-
-    projection_report = materialize_research_projection_assets(
-        operation="rebuild",
-        canonical_output_dir=canonical_dir,
-        research_output_dir=dagster_dir,
-        dataset_version="dagster-stage7-v1",
-        timeframes=("15m",),
-        strategy_space={
-            "family_keys": ["ma_cross"],
-            "template_ids": [],
-            "exclude_template_manifest_hashes": [],
-            "max_parameter_combinations": 64,
-            "search_space_overrides": {},
-        },
-        combination_count=4,
-        param_batch_size=2,
-        series_batch_size=1,
-        backtest_timeframe="15m",
-        selection_policy="all_policy_pass",
-        min_robust_score=0.0,
-        decision_lag_bars_max=25,
-        require_out_of_sample_pass=False,
-        min_trade_count=1,
-        min_trade_count_per_fold=1,
-        max_drawdown_cap=1.0,
-        min_positive_fold_ratio=0.0,
-        min_parameter_stability=0.0,
-        min_slippage_score=0.0,
-    )
-    assert projection_report["success"] is True
-    assert set(projection_report["selected_assets"]) == {"research_signal_candidates"}
-    assert "research_signal_candidates" in projection_report["materialized_assets"]
-    assert projection_report["rows_by_table"]["research_signal_candidates"] > 0
-    assert (
-        Path(projection_report["output_paths"]["research_signal_candidates"]) / "_delta_log"
-    ).exists()
-    candidate_rows = read_delta_table_rows(
-        Path(projection_report["output_paths"]["research_signal_candidates"])
-    )
-    assert isinstance(candidate_rows, list)
-    assert candidate_rows
-    assert all(float(row["score"]) > 0.0 for row in candidate_rows)
-    assert all(str(row["campaign_run_id"]).startswith("crun_") for row in candidate_rows)
 
 
 @requires_spark_delta_runtime

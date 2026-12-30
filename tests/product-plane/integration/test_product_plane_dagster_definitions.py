@@ -17,14 +17,11 @@ from trading_advisor_3000.dagster_defs import (
     MOEX_RESEARCH_BAR_REBUILD_JOB_NAME,
     MOEX_RESEARCH_INDICATOR_SIDECAR_JOB_NAME,
     PRODUCT_PLANE_NIGHTLY_JOB_NAMES,
-    RESEARCH_BACKTEST_AFTER_STRATEGY_REGISTRY_SENSOR_NAME,
     RESEARCH_BACKTEST_JOB_NAME,
     RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME,
     RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME,
     RESEARCH_DATA_PREP_JOB_NAME,
-    RESEARCH_PROJECTION_AFTER_BACKTEST_SENSOR_NAME,
     RESEARCH_PROJECTION_JOB_NAME,
-    RESEARCH_STRATEGY_REGISTRY_AFTER_DATA_PREP_SENSOR_NAME,
     STRATEGY_REGISTRY_REFRESH_JOB_NAME,
     assert_product_plane_definitions_executable,
     build_product_plane_definitions,
@@ -51,6 +48,7 @@ def test_product_plane_definitions_expose_regular_data_rebuild_jobs_and_cascade_
     assert STRATEGY_REGISTRY_REFRESH_JOB_NAME in job_names
     assert RESEARCH_BACKTEST_JOB_NAME in job_names
     assert RESEARCH_PROJECTION_JOB_NAME in job_names
+    assert RESEARCH_BACKTEST_JOB_NAME not in PRODUCT_PLANE_NIGHTLY_JOB_NAMES
 
     schedule_names = {schedule.name for schedule in repository.schedule_defs}
     sensor_names = {sensor.name for sensor in repository.sensor_defs}
@@ -58,9 +56,13 @@ def test_product_plane_definitions_expose_regular_data_rebuild_jobs_and_cascade_
     assert MOEX_CF_CATCH_UP_AFTER_MOEX_BASELINE_SENSOR_NAME in sensor_names
     assert RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME not in sensor_names
     assert MOEX_HISTORICAL_DATA_REBUILD_RESEARCH_PREP_SENSOR_NAME in sensor_names
-    assert RESEARCH_STRATEGY_REGISTRY_AFTER_DATA_PREP_SENSOR_NAME in sensor_names
-    assert RESEARCH_BACKTEST_AFTER_STRATEGY_REGISTRY_SENSOR_NAME in sensor_names
-    assert RESEARCH_PROJECTION_AFTER_BACKTEST_SENSOR_NAME in sensor_names
+    assert sensor_names.isdisjoint(
+        {
+            "strategy_registry_refresh_after_research_data_prep_sensor",
+            "research_backtest_after_strategy_registry_refresh_sensor",
+            "research_projection_after_research_backtest_sensor",
+        }
+    )
     assert RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME in sensor_names
 
 
