@@ -249,7 +249,7 @@ for Brent at 15 minutes. Costs and sizing come from the campaign file.
 
 ```text
 python -E -P -B deployment/duckdb-production/dagster_backtest.py --production PRODUCTION --duckdb VENDOR --campaign product-plane/campaigns/duckdb_br_15m.backtest.yaml --output NEW_DIRECTORY
-python -E -P -B deployment/duckdb-production/verify_campaign.py NEW_DIRECTORY --production PRODUCTION --duckdb VENDOR
+python -E -P -B deployment/duckdb-production/verify_campaign.py NEW_DIRECTORY/runs/br15/run --production PRODUCTION --duckdb VENDOR
 ```
 
 The job reads the published market and matching historical valuation
