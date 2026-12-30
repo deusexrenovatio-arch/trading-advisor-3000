@@ -74,7 +74,9 @@ Public API не требует обёртки вокруг каждой функ
 
 ### AS-03 — Авторитетные данные и владение состоянием
 
-Market/research/economics truth принадлежит Delta; durable runtime state —
+Для исторического движка стратегий DuckDB хранит выбранные рыночные данные,
+оценку ГО, результаты и реестр кампании. Остальные владельцы сохраняют
+текущие контракты хранения. Durable runtime state принадлежит
 своему PostgreSQL owner. Contracts не исполняет вычисления и не владеет storage.
 Публикация выбирает принятый baseline; verification/staging не подменяют current.
 Доказательство: схема/manifest, точные roots/versions, writers, publish semantics
@@ -91,12 +93,12 @@ output, принятый consumer. Handwritten fixture не заменяет run
 
 ### AS-05 — Подходящий native owner
 
-Spark владеет широкими transforms; Delta — durable analytical tables; Dagster —
+Spark владеет широкими transforms. Delta хранит таблицы прежнего контура подготовки. Dagster владеет
 повторяемыми jobs/assets/schedules; pandas-ta-classic — стандартными индикаторами;
-vectorbt — симуляцией; Optuna — адаптивным поиском. DuckDB — локальным анализом.
+vectorbt — симуляцией; Optuna — адаптивным поиском. DuckDB владеет SQL, транзакцией и чтением результатов исторических кампаний.
 Python координирует, адаптирует, валидирует и реализует обоснованные специфические
 relationships. Fallback требует явного основания у Native Runtime Ownership.
-Delta predicates/projection применяются до Python; row-list scans не становятся
+Фильтры и выбор столбцов DuckDB или Delta применяются до Python; row-list scans не становятся
 активным research/backtest fallback.
 Доказательство: native primitive, Python boundary, фактический run/readback.
 
