@@ -39,9 +39,7 @@ from .research_assets import (
     research_data_prep_after_moex_cf_catch_up_sensor,
     research_data_prep_after_moex_data_rebuild_sensor,
     research_data_prep_job,
-    research_projection_job,
     research_worker_health_sensor,
-    strategy_registry_refresh_job,
 )
 
 PRODUCT_PLANE_NIGHTLY_JOB_NAMES = (
@@ -73,9 +71,7 @@ product_plane_definitions = Definitions(
         moex_indicator_rebuild_job,
         moex_derived_indicator_rebuild_job,
         moex_research_indicator_sidecar_job,
-        strategy_registry_refresh_job,
         research_backtest_job,
-        research_projection_job,
     ],
     schedules=[moex_baseline_daily_update_schedule],
     sensors=[

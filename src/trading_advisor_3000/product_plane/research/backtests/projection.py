@@ -4,7 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from trading_advisor_3000.product_plane.contracts import (
     DecisionCandidate,
@@ -29,7 +29,10 @@ from .evaluation import build_strategy_evaluation_profiles
 from .input_requirements import loader_columns_for_search_specs
 from .money import current_money_model_version, is_historical_margin_run
 from .ranking import DEFAULT_RANKING_POLICY_ID
-from .results import require_current_money, results_store_contract, write_stage6_artifacts
+from .results import require_current_money
+
+if TYPE_CHECKING:
+    from ..market import Market
 
 
 def _stable_hash(text: str) -> str:
@@ -86,24 +89,19 @@ class CandidateProjectionRequest:
 
 def project_runtime_candidates(
     *,
-    dataset_output_dir: Path,
-    indicator_output_dir: Path,
-    derived_indicator_output_dir: Path,
-    output_dir: Path,
+    market: Market,
     request: CandidateProjectionRequest,
     ranking_rows: list[dict[str, object]] | None = None,
     strategy_registry: StrategyRegistry | None = None,
     cache: ResearchFrameCache | None = None,
     config: BacktestEngineConfig | None = None,
 ) -> dict[str, object]:
-    if is_historical_margin_run():
+    if is_historical_margin_run() or market.pin:
         raise ValueError("historical margin results cannot be projected")
     registry = strategy_registry or build_strategy_registry()
     engine_config = config or BacktestEngineConfig()
     if ranking_rows is None:
-        raise ValueError(
-            "projection requires explicit ranking rows from the Delta-backed orchestration layer"
-        )
+        raise ValueError("projection requires explicit ranking rows from the orchestration layer")
     if not ranking_rows:
         raise ValueError("projection requires accepted Optuna trial rows or ranking rows")
 
@@ -142,9 +140,7 @@ def project_runtime_candidates(
         }
         input_columns = loader_columns_for_search_specs((search_spec,))
         series_frames, _, _ = load_backtest_frames(
-            dataset_output_dir=dataset_output_dir,
-            indicator_output_dir=indicator_output_dir,
-            derived_indicator_output_dir=derived_indicator_output_dir,
+            market=market,
             request=ResearchSliceRequest(
                 dataset_version=dataset_version,
                 indicator_set_version=indicator_set_version,
@@ -247,19 +243,11 @@ def project_runtime_candidates(
         ranking_rows=ranking_rows,
         candidate_rows=projected_rows,
     )
-    output_paths = write_stage6_artifacts(
-        output_dir=output_dir,
-        ranking_rows=ranking_rows,
-        candidate_rows=projected_rows,
-        evaluation_profile_rows=evaluation_profile_rows,
-    )
     return {
         "projection_request": request,
         "candidate_rows": projected_rows,
         "candidate_contracts": contracts,
         "evaluation_profile_rows": evaluation_profile_rows,
-        "delta_manifest": results_store_contract(),
-        "output_paths": output_paths,
     }
 
 

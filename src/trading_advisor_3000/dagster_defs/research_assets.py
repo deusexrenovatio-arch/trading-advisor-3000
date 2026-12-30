@@ -37,7 +37,6 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
     has_delta_log,
     read_delta_table_frame,
     read_delta_table_rows,
-    read_filtered_delta_table_rows,
     write_delta_table_rows,
 )
 from trading_advisor_3000.product_plane.data_plane.moex.storage_roots import (
@@ -63,14 +62,6 @@ from trading_advisor_3000.product_plane.research.backtests import (
     DEFAULT_RANKING_POLICY_ID,
     DEFAULT_RANKING_STRESS_SLIPPAGE_BPS,
     SIZING_MODE_RISK_PER_TRADE,
-    BacktestBatchRequest,
-    BacktestEngineConfig,
-    CandidateProjectionRequest,
-    RankingPolicy,
-    StrategyFamilySearchSpec,
-    project_runtime_candidates,
-    rank_backtest_results,
-    run_backtest_batch,
 )
 from trading_advisor_3000.product_plane.research.continuous_front import (
     CONTINUOUS_FRONT_TABLES,
@@ -101,10 +92,10 @@ from trading_advisor_3000.product_plane.research.indicators import (
     indicator_store_contract,
     materialize_indicator_frames,
 )
+from trading_advisor_3000.product_plane.research.jobs.strategy import research_backtest_job
 from trading_advisor_3000.product_plane.research.registry_store import (
     build_campaign_id,
     build_campaign_run_id,
-    registry_output_paths,
     research_registry_root,
     write_campaign_definition,
     write_campaign_run,
@@ -113,7 +104,6 @@ from trading_advisor_3000.product_plane.research.registry_store import (
 from trading_advisor_3000.product_plane.research.strategies.families import (
     phase_stg02_family_adapters,
 )
-from trading_advisor_3000.product_plane.research.strategy_space import prepare_strategy_space
 from trading_advisor_3000.spark_jobs import (
     DEFAULT_SPARK_MASTER,
     run_continuous_front_spark_job,
@@ -144,9 +134,7 @@ MOEX_RESEARCH_BAR_REBUILD_JOB_NAME = "moex_research_bar_rebuild_job"
 MOEX_INDICATOR_REBUILD_JOB_NAME = "moex_indicator_rebuild_job"
 MOEX_DERIVED_INDICATOR_REBUILD_JOB_NAME = "moex_derived_indicator_rebuild_job"
 MOEX_RESEARCH_INDICATOR_SIDECAR_JOB_NAME = "moex_research_indicator_sidecar_job"
-STRATEGY_REGISTRY_REFRESH_JOB_NAME = "strategy_registry_refresh_job"
 RESEARCH_BACKTEST_JOB_NAME = "research_backtest_job"
-RESEARCH_PROJECTION_JOB_NAME = "research_projection_job"
 RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME = "research_data_prep_after_moex_sensor"
 MOEX_CF_CATCH_UP_AFTER_MOEX_BASELINE_SENSOR_NAME = "moex_cf_catch_up_after_moex_baseline_sensor"
 RESEARCH_DATA_PREP_AFTER_MOEX_CF_CATCH_UP_SENSOR_NAME = (
@@ -200,13 +188,9 @@ DEFAULT_VOLUME_PROFILE_TICK_SIZE_BY_INSTRUMENT = {
 
 RESEARCH_CAMPAIGN_CONTEXT_ASSET = "research_campaign_context"
 RESEARCH_CAMPAIGN_DATA_PREP_SUMMARY_ASSET = "research_campaign_data_prep_summary"
-RESEARCH_CAMPAIGN_BACKTEST_SUMMARY_ASSET = "research_campaign_backtest_summary"
-RESEARCH_CAMPAIGN_PROJECTION_SUMMARY_ASSET = "research_campaign_projection_summary"
 RESEARCH_CAMPAIGN_LIFECYCLE_ASSETS = (
     RESEARCH_CAMPAIGN_CONTEXT_ASSET,
     RESEARCH_CAMPAIGN_DATA_PREP_SUMMARY_ASSET,
-    RESEARCH_CAMPAIGN_BACKTEST_SUMMARY_ASSET,
-    RESEARCH_CAMPAIGN_PROJECTION_SUMMARY_ASSET,
 )
 
 RESEARCH_DATA_PREP_ASSETS = (
@@ -545,7 +529,6 @@ def _research_config_schema() -> dict[str, object]:
         "volume_profile_raw_1m_table_path": Field(str, default_value="", is_required=False),
         "volume_profile_tick_size_by_instrument": Field(dict, default_value={}, is_required=False),
         "code_version": str,
-        "prepare_strategy_space": Field(bool, default_value=False, is_required=False),
         "strategy_space": dict,
         "strategy_space_id": str,
         "search_specs": [dict],
@@ -632,20 +615,6 @@ def _research_campaign_job_config_mapping(dagster_job_name: str) -> ConfigMappin
     )
 
 
-_CAMPAIGN_TARGETS_BY_JOB = {
-    RESEARCH_DATA_PREP_JOB_NAME: {"data_prep"},
-    STRATEGY_REGISTRY_REFRESH_JOB_NAME: {"backtest", "projection"},
-    RESEARCH_BACKTEST_JOB_NAME: {"backtest", "projection"},
-    RESEARCH_PROJECTION_JOB_NAME: {"projection"},
-}
-
-_CAMPAIGN_TERMINAL_STAGE_BY_SUMMARY_ASSET = {
-    RESEARCH_CAMPAIGN_DATA_PREP_SUMMARY_ASSET: "data_prep",
-    RESEARCH_CAMPAIGN_BACKTEST_SUMMARY_ASSET: "backtest",
-    RESEARCH_CAMPAIGN_PROJECTION_SUMMARY_ASSET: "projection",
-}
-
-
 def _campaign_context_config_from_run_config(run_config: object) -> dict[str, object] | None:
     return _op_config_from_run_config(run_config, RESEARCH_CAMPAIGN_CONTEXT_ASSET)
 
@@ -704,8 +673,7 @@ def _job_name_from_campaign_context(context: object, context_config: Mapping[str
 
 
 def _validate_campaign_target_for_job(*, target_stage: str, job_name: str) -> None:
-    allowed_targets = _CAMPAIGN_TARGETS_BY_JOB.get(job_name)
-    if allowed_targets is None or target_stage in allowed_targets:
+    if job_name == RESEARCH_DATA_PREP_JOB_NAME and target_stage == "data_prep":
         return
     raise ValueError(
         f"campaign target_stage `{target_stage}` is not compatible with Dagster job `{job_name}`"
@@ -732,7 +700,6 @@ def _campaign_research_config(
     campaign_id: str,
     campaign_run_id: str,
     reuse_existing_materialization: bool,
-    prepare_strategy_space_config: bool,
 ) -> dict[str, object]:
     common = _research_campaigns()._dagster_common_kwargs(  # type: ignore[attr-defined]
         normalized_config=dict(normalized_config),
@@ -810,12 +777,6 @@ def _campaign_research_config(
         decision_lag_bars_max=int(common["decision_lag_bars_max"]),
         reuse_existing_materialization=reuse_existing_materialization,
     )
-    if prepare_strategy_space_config:
-        return _prepare_strategy_space_run_config(
-            research_config,
-            campaign_id=campaign_id,
-            campaign_run_id=campaign_run_id,
-        )
     return research_config
 
 
@@ -850,19 +811,6 @@ def _build_research_campaign_context_payload(
         materialized_root,
         materialization_key=materialization_key,
     )
-    if (
-        dagster_job_name
-        in {
-            STRATEGY_REGISTRY_REFRESH_JOB_NAME,
-            RESEARCH_BACKTEST_JOB_NAME,
-            RESEARCH_PROJECTION_JOB_NAME,
-        }
-        and not materialization_exists
-    ):
-        raise ValueError(
-            f"{dagster_job_name} requires an existing research gold layer for "
-            f"materialization_key `{materialization_key}`"
-        )
     reuse_existing_materialization = materialization_exists and not bool(
         normalized_config["execution"]["force_rematerialize"]
     )
@@ -870,11 +818,6 @@ def _build_research_campaign_context_payload(
         target_stage=target_stage,
         reuse_existing_materialization=reuse_existing_materialization,
     )
-    prepare_strategy_space_config = dagster_job_name in {
-        STRATEGY_REGISTRY_REFRESH_JOB_NAME,
-        RESEARCH_BACKTEST_JOB_NAME,
-        RESEARCH_PROJECTION_JOB_NAME,
-    }
     research_config = _campaign_research_config(
         normalized_config=normalized_config,
         materialized_root=materialized_root,
@@ -883,7 +826,6 @@ def _build_research_campaign_context_payload(
         campaign_id=campaign_id,
         campaign_run_id=campaign_run_id,
         reuse_existing_materialization=reuse_existing_materialization,
-        prepare_strategy_space_config=prepare_strategy_space_config,
     )
     warnings: list[str] = []
     if reuse_existing_materialization:
@@ -984,7 +926,27 @@ def build_research_campaign_run_config(
     repo_root: Path | None = None,
     dagster_job_name: str = "",
     run_id: str = "",
+    production: Path | None = None,
+    output: Path | None = None,
 ) -> dict[str, object]:
+    if (
+        dagster_job_name == RESEARCH_BACKTEST_JOB_NAME
+        or production is not None
+        or output is not None
+    ):
+        if dagster_job_name not in ("", RESEARCH_BACKTEST_JOB_NAME):
+            raise ValueError("production and output are only valid for research_backtest_job")
+        if production is None or output is None:
+            raise ValueError("research_backtest_job requires production and output")
+        if operation or refresh_admission or run_id:
+            raise ValueError("a native backtest owns its run and cannot request data preparation")
+        if (campaign_config is None) == (campaign_config_path is None):
+            raise ValueError("provide exactly one campaign_config or campaign_config_path")
+        request = {"production": str(production.resolve()), "output": str(output.resolve())}
+        if campaign_config_path is not None:
+            config_path = (repo_root or Path.cwd()) / campaign_config_path
+            return {**request, "campaign_config_path": str(config_path.resolve())}
+        return {**request, "campaign_config": dict(campaign_config or {})}
     context_config: dict[str, object] = {
         "operation": operation or "",
         "refresh_admission": dict(refresh_admission or {}),
@@ -996,15 +958,9 @@ def build_research_campaign_run_config(
         "run_id": run_id.strip() if run_id else _research_campaigns().build_run_id(),
         "dagster_job_name": dagster_job_name,
     }
-    normalized_config, _, _ = _normalized_campaign_from_context_config(context_config)
-    job_name = (
-        dagster_job_name
-        or {
-            "data_prep": RESEARCH_DATA_PREP_JOB_NAME,
-            "backtest": RESEARCH_BACKTEST_JOB_NAME,
-            "projection": RESEARCH_PROJECTION_JOB_NAME,
-        }[str(normalized_config["target_stage"])]
-    )
+    job_name = dagster_job_name or RESEARCH_DATA_PREP_JOB_NAME
+    if job_name != RESEARCH_DATA_PREP_JOB_NAME:
+        raise ValueError(f"unsupported research campaign Dagster job `{job_name}`")
     context_config["dagster_job_name"] = job_name
     campaign_context = _build_research_campaign_context_payload(
         context_config=context_config,
@@ -1016,26 +972,17 @@ def build_research_campaign_run_config(
     ops: dict[str, object] = {
         RESEARCH_CAMPAIGN_CONTEXT_ASSET: {"config": context_config},
     }
-    if job_name == RESEARCH_DATA_PREP_JOB_NAME:
-        research_config = configure_admission(
-            research_config, operation=operation, refresh_admission=refresh_admission
-        )
-        for op_name in (
-            "continuous_front_bars",
-            "research_datasets",
-            "research_indicator_frames",
-            "research_derived_indicator_frames",
-            "continuous_front_indicator_acceptance_report",
-        ):
-            ops[op_name] = {"config": research_config}
-    elif job_name == STRATEGY_REGISTRY_REFRESH_JOB_NAME:
-        ops["research_datasets"] = {"config": {**research_config, "prepare_strategy_space": True}}
-    elif job_name == RESEARCH_BACKTEST_JOB_NAME:
-        ops["research_backtest_batches"] = {"config": research_config}
-    elif job_name == RESEARCH_PROJECTION_JOB_NAME:
-        ops["research_signal_candidates"] = {"config": research_config}
-    else:
-        raise ValueError(f"unsupported research campaign Dagster job `{job_name}`")
+    research_config = configure_admission(
+        research_config, operation=operation, refresh_admission=refresh_admission
+    )
+    for op_name in (
+        "continuous_front_bars",
+        "research_datasets",
+        "research_indicator_frames",
+        "research_derived_indicator_frames",
+        "continuous_front_indicator_acceptance_report",
+    ):
+        ops[op_name] = {"config": research_config}
     return {"ops": ops}
 
 
@@ -1182,75 +1129,6 @@ def _config_string_sequence(config: dict[str, object], key: str) -> tuple[str, .
     return tuple(str(item).strip() for item in value if str(item).strip())
 
 
-def _strategy_space_combination_count(
-    strategy_space: Mapping[str, object],
-    family_search_specs: Sequence[object],
-) -> int:
-    optimizer = (
-        dict(strategy_space.get("optimizer", {})) if isinstance(strategy_space, Mapping) else {}
-    )
-    if str(optimizer.get("engine", "grid")) == "optuna":
-        return int(optimizer.get("n_trials", 0) or 0) * len(family_search_specs)
-    combination_count = 0
-    for spec in family_search_specs:
-        count = 1
-        for values in spec.search_spec.parameter_space.values():
-            count *= max(1, len(values))
-        combination_count += count
-    return combination_count
-
-
-def _prepare_strategy_space_run_config(
-    config: dict[str, object],
-    *,
-    campaign_id: str,
-    campaign_run_id: str,
-    created_at: str = "2026-04-18T00:00:00Z",
-) -> dict[str, object]:
-    strategy_space = dict(
-        _config_value(config, "strategy_space", _default_strategy_space())
-        or _default_strategy_space()
-    )
-    prepared_strategy_space = prepare_strategy_space(
-        registry_root=Path(str(_config_value(config, "registry_root"))).resolve(),
-        strategy_space=strategy_space,
-        backtest_policy={
-            "combination_count": int(_config_value(config, "combination_count", 1)),
-            "param_batch_size": int(_config_value(config, "param_batch_size", 25)),
-            "series_batch_size": int(_config_value(config, "series_batch_size", 4)),
-            "backtest_timeframe": str(_config_value(config, "backtest_timeframe", "")),
-        },
-        execution_policy={
-            "fees_bps": float(_config_value(config, "fees_bps", 0.0)),
-            "slippage_bps": float(_config_value(config, "slippage_bps", 0.0)),
-            "allow_short": bool(_config_value(config, "allow_short", True)),
-            "window_count": int(_config_value(config, "window_count", 1)),
-            "sizing_mode": str(_config_value(config, "sizing_mode", SIZING_MODE_RISK_PER_TRADE)),
-            "risk_per_trade_pct": float(_config_value(config, "risk_per_trade_pct", 0.01)),
-            "max_contracts": _config_optional_positive_int(config, "max_contracts"),
-            "max_margin_fraction": _config_optional_positive_float(
-                config, "max_margin_fraction", 1.0
-            ),
-            "commission_per_contract": float(_config_value(config, "commission_per_contract", 0.0)),
-            "slippage_ticks": float(_config_value(config, "slippage_ticks", 0.0)),
-        },
-        campaign_id=campaign_id,
-        campaign_run_id=campaign_run_id,
-        created_at=created_at,
-    )
-    prepared_config = dict(config)
-    prepared_config["strategy_space"] = strategy_space
-    prepared_config["strategy_space_id"] = prepared_strategy_space.strategy_space_id
-    prepared_config["search_specs"] = [
-        spec.to_dict() for spec in prepared_strategy_space.family_search_specs
-    ]
-    prepared_config["combination_count"] = _strategy_space_combination_count(
-        strategy_space,
-        prepared_strategy_space.family_search_specs,
-    )
-    return prepared_config
-
-
 def _canonical_table_path(config: dict[str, object], table_name: str) -> Path:
     return (
         Path(str(_config_value(config, "canonical_output_dir"))).resolve() / f"{table_name}.delta"
@@ -1311,13 +1189,7 @@ def _research_output_paths(
     *, registry_root: Path, materialized_output_dir: Path, results_output_dir: Path
 ) -> dict[str, str]:
     resolved_materialized = materialized_output_dir.resolve()
-    resolved_results = results_output_dir.resolve()
-    registry_paths = registry_output_paths(registry_root=registry_root)
     return {
-        **{
-            table_name: registry_paths[table_name]
-            for table_name in STRATEGY_REGISTRY_REFRESH_ASSETS
-        },
         "continuous_front_bars": (resolved_materialized / "continuous_front_bars.delta").as_posix(),
         "continuous_front_roll_events": (
             resolved_materialized / "continuous_front_roll_events.delta"
@@ -1346,50 +1218,6 @@ def _research_output_paths(
             table_name: (resolved_materialized / f"{table_name}.delta").as_posix()
             for table_name in CF_INDICATOR_TABLES
         },
-        "research_strategy_search_specs": (
-            resolved_results / "research_strategy_search_specs.delta"
-        ).as_posix(),
-        "research_vbt_search_runs": (
-            resolved_results / "research_vbt_search_runs.delta"
-        ).as_posix(),
-        "research_optimizer_studies": (
-            resolved_results / "research_optimizer_studies.delta"
-        ).as_posix(),
-        "research_optimizer_trials": (
-            resolved_results / "research_optimizer_trials.delta"
-        ).as_posix(),
-        "research_vbt_param_results": (
-            resolved_results / "research_vbt_param_results.delta"
-        ).as_posix(),
-        "research_vbt_param_gate_events": (
-            resolved_results / "research_vbt_param_gate_events.delta"
-        ).as_posix(),
-        "research_vbt_ephemeral_indicator_cache": (
-            resolved_results / "research_vbt_ephemeral_indicator_cache.delta"
-        ).as_posix(),
-        "research_strategy_promotion_events": (
-            resolved_results / "research_strategy_promotion_events.delta"
-        ).as_posix(),
-        "research_backtest_batches": (
-            resolved_results / "research_backtest_batches.delta"
-        ).as_posix(),
-        "research_backtest_runs": (resolved_results / "research_backtest_runs.delta").as_posix(),
-        "research_strategy_stats": (resolved_results / "research_strategy_stats.delta").as_posix(),
-        "research_trade_records": (resolved_results / "research_trade_records.delta").as_posix(),
-        "research_order_records": (resolved_results / "research_order_records.delta").as_posix(),
-        "research_drawdown_records": (
-            resolved_results / "research_drawdown_records.delta"
-        ).as_posix(),
-        "research_strategy_rankings": (
-            resolved_results / "research_strategy_rankings.delta"
-        ).as_posix(),
-        "research_strategy_evaluation_profiles": (
-            resolved_results / "research_strategy_evaluation_profiles.delta"
-        ).as_posix(),
-        "research_signal_candidates": (
-            resolved_results / "research_signal_candidates.delta"
-        ).as_posix(),
-        "research_run_findings": (resolved_results / "research_run_findings.delta").as_posix(),
     }
 
 
@@ -2344,13 +2172,6 @@ def continuous_front_qc_report(
 @snapshot_materialization(("research_datasets", "research_instrument_tree", "research_bar_views"))
 def research_datasets(context) -> dict[str, object]:
     config = dict(context.op_execution_context.op_config)
-    if bool(_config_value(config, "prepare_strategy_space", False)):
-        campaign_run_id = str(_config_value(config, "campaign_run_id"))
-        config = _prepare_strategy_space_run_config(
-            config,
-            campaign_id="camp_regular_research_cascade",
-            campaign_run_id=campaign_run_id,
-        )
     registry_root = Path(str(_config_value(config, "registry_root"))).resolve()
     materialized_output_dir = _materialized_output_dir(config)
     results_output_dir = _results_output_dir(config)
@@ -2471,7 +2292,6 @@ def research_datasets(context) -> dict[str, object]:
             ),
             spark_master=str(_config_value(config, "spark_master", "")) or DEFAULT_SPARK_MASTER,
         )
-    optimizer_policy = _optimizer_policy_from_research_config(config)
     resolved_volume_profile_raw_1m_table_path = _resolve_volume_profile_raw_1m_table_path(
         _config_value(config, "volume_profile_raw_1m_table_path", "")
     )
@@ -2504,101 +2324,6 @@ def research_datasets(context) -> dict[str, object]:
             _config_value(config, "volume_profile_tick_size_by_instrument", {}),
             strict=False,
         ),
-        "backtest_request": {
-            "strategy_space_id": str(_config_value(config, "strategy_space_id")),
-            "search_specs": [dict(item) for item in _config_value(config, "search_specs", [])],
-            "combination_count": int(_config_value(config, "combination_count", 1)),
-            "param_batch_size": int(_config_value(config, "param_batch_size", 25)),
-            "series_batch_size": int(_config_value(config, "series_batch_size", 4)),
-            "timeframe": str(
-                _config_value(
-                    config,
-                    "backtest_timeframe",
-                    str(_config_value(config, "base_timeframe", "15m")),
-                )
-            ),
-            "contract_ids": tuple(
-                str(item) for item in _config_value(config, "backtest_contract_ids", [])
-            ),
-            "instrument_ids": tuple(
-                str(item) for item in _config_value(config, "backtest_instrument_ids", [])
-            ),
-            "optimizer_policy": optimizer_policy,
-        },
-        "engine_config": {
-            "fees_bps": float(_config_value(config, "fees_bps", 0.0)),
-            "slippage_bps": float(_config_value(config, "slippage_bps", 0.0)),
-            "allow_short": bool(_config_value(config, "allow_short", True)),
-            "window_count": int(_config_value(config, "window_count", 1)),
-            "sizing_mode": str(_config_value(config, "sizing_mode", SIZING_MODE_RISK_PER_TRADE)),
-            "risk_per_trade_pct": float(_config_value(config, "risk_per_trade_pct", 0.01)),
-            "max_contracts": _config_optional_positive_int(config, "max_contracts"),
-            "max_margin_fraction": _config_optional_positive_float(
-                config, "max_margin_fraction", 1.0
-            ),
-            "commission_per_contract": float(_config_value(config, "commission_per_contract", 0.0)),
-            "slippage_ticks": float(_config_value(config, "slippage_ticks", 0.0)),
-        },
-        "ranking_policy": {
-            "policy_id": str(_config_value(config, "ranking_policy_id", DEFAULT_RANKING_POLICY_ID)),
-            "metric_order": tuple(
-                str(item)
-                for item in _config_value(
-                    config,
-                    "ranking_metric_order",
-                    DEFAULT_RANKING_METRIC_ORDER,
-                )
-            ),
-            "require_out_of_sample_pass": bool(
-                _config_value(config, "require_out_of_sample_pass", True)
-            ),
-            "min_trade_count": int(
-                _config_value(config, "min_trade_count", DEFAULT_RANKING_MIN_TRADE_COUNT)
-            ),
-            "min_trade_count_per_fold": int(
-                _config_value(
-                    config,
-                    "min_trade_count_per_fold",
-                    DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD,
-                )
-            ),
-            "min_fold_count": int(
-                _config_value(config, "min_fold_count", DEFAULT_RANKING_MIN_FOLD_COUNT)
-            ),
-            "max_drawdown_cap": float(
-                _config_value(config, "max_drawdown_cap", DEFAULT_RANKING_MAX_DRAWDOWN_CAP)
-            ),
-            "min_positive_fold_ratio": float(
-                _config_value(
-                    config,
-                    "min_positive_fold_ratio",
-                    DEFAULT_RANKING_MIN_POSITIVE_FOLD_RATIO,
-                )
-            ),
-            "stress_slippage_bps": float(
-                _config_value(config, "stress_slippage_bps", DEFAULT_RANKING_STRESS_SLIPPAGE_BPS)
-            ),
-            "min_parameter_stability": float(
-                _config_value(
-                    config,
-                    "min_parameter_stability",
-                    DEFAULT_RANKING_MIN_PARAMETER_STABILITY,
-                )
-            ),
-            "min_slippage_score": float(
-                _config_value(config, "min_slippage_score", DEFAULT_RANKING_MIN_SLIPPAGE_SCORE)
-            ),
-        },
-        "projection_request": {
-            "selection_policy": str(
-                _config_value(config, "selection_policy", "top_robust_per_series")
-            ),
-            "max_candidates_per_partition": int(
-                _config_value(config, "max_candidates_per_partition", 1)
-            ),
-            "min_robust_score": float(_config_value(config, "min_robust_score", 0.55)),
-            "decision_lag_bars_max": int(_config_value(config, "decision_lag_bars_max", 1)),
-        },
         "dataset_manifest": report["dataset_manifest"],
         "output_paths": {
             **_research_output_paths(
@@ -2947,119 +2672,6 @@ def _validate_strategy_seed_inventory(*, registry_root: Path) -> None:
         )
 
 
-@asset(group_name="research")
-def research_strategy_families(
-    research_datasets: dict[str, object],
-) -> list[dict[str, object]]:
-    registry_root = Path(str(research_datasets["registry_root"]))
-    _validate_strategy_seed_inventory(registry_root=registry_root)
-    return [
-        dict(row)
-        for row in read_delta_table_rows(registry_root / "research_strategy_families.delta")
-    ]
-
-
-@asset(group_name="research")
-def research_strategy_templates(
-    research_strategy_families: list[dict[str, object]],
-    research_datasets: dict[str, object],
-) -> list[dict[str, object]]:
-    del research_strategy_families
-    registry_root = Path(str(research_datasets["registry_root"]))
-    return [
-        dict(row)
-        for row in read_delta_table_rows(registry_root / "research_strategy_templates.delta")
-    ]
-
-
-@asset(group_name="research")
-def research_strategy_template_modules(
-    research_strategy_templates: list[dict[str, object]],
-    research_datasets: dict[str, object],
-) -> list[dict[str, object]]:
-    del research_strategy_templates
-    registry_root = Path(str(research_datasets["registry_root"]))
-    return [
-        dict(row)
-        for row in read_delta_table_rows(registry_root / "research_strategy_template_modules.delta")
-    ]
-
-
-def _backtest_request_config(research_datasets: dict[str, object]) -> BacktestBatchRequest:
-    payload = dict(research_datasets["backtest_request"])
-    return BacktestBatchRequest(
-        campaign_run_id=str(research_datasets["campaign_run_id"]),
-        strategy_space_id=str(payload["strategy_space_id"]),
-        dataset_version=str(research_datasets["dataset_version"]),
-        contour_id=str(research_datasets.get("contour_id", "native_tradable")),
-        indicator_set_version=str(research_datasets["indicator_set_version"]),
-        derived_indicator_set_version=str(research_datasets["derived_indicator_set_version"]),
-        search_specs=tuple(
-            StrategyFamilySearchSpec.from_dict(item) for item in payload["search_specs"]
-        ),
-        combination_count=int(payload["combination_count"]),
-        param_batch_size=int(payload["param_batch_size"]),
-        series_batch_size=int(payload["series_batch_size"]),
-        timeframe=str(payload["timeframe"]),
-        contract_ids=tuple(str(item) for item in payload["contract_ids"]),
-        instrument_ids=tuple(str(item) for item in payload["instrument_ids"]),
-        optimizer_policy=dict(payload.get("optimizer_policy", {"engine": "grid"})),
-        validation_plan=dict(research_datasets.get("validation_plan", {})),
-    )
-
-
-def _engine_config(research_datasets: dict[str, object]) -> BacktestEngineConfig:
-    payload = dict(research_datasets["engine_config"])
-    raw_max_contracts = payload.get("max_contracts")
-    max_contracts = None if raw_max_contracts in (None, 0, "") else int(raw_max_contracts)
-    raw_max_margin_fraction = payload.get("max_margin_fraction", 1.0)
-    max_margin_fraction = (
-        None if raw_max_margin_fraction in (None, 0, "") else float(raw_max_margin_fraction)
-    )
-    return BacktestEngineConfig(
-        fees_bps=float(payload["fees_bps"]),
-        slippage_bps=float(payload["slippage_bps"]),
-        allow_short=bool(payload["allow_short"]),
-        window_count=int(payload["window_count"]),
-        sizing_mode=str(payload.get("sizing_mode", SIZING_MODE_RISK_PER_TRADE)),
-        risk_per_trade_pct=float(payload.get("risk_per_trade_pct", 0.01)),
-        max_contracts=max_contracts,
-        max_margin_fraction=max_margin_fraction,
-        commission_per_contract=float(payload.get("commission_per_contract", 0.0)),
-        slippage_ticks=float(payload.get("slippage_ticks", 0.0)),
-    )
-
-
-def _ranking_policy(research_datasets: dict[str, object]) -> RankingPolicy:
-    payload = dict(research_datasets["ranking_policy"])
-    return RankingPolicy(
-        policy_id=str(payload["policy_id"]),
-        metric_order=tuple(str(item) for item in payload["metric_order"]),
-        require_out_of_sample_pass=bool(payload["require_out_of_sample_pass"]),
-        min_trade_count=int(payload["min_trade_count"]),
-        min_trade_count_per_fold=int(
-            payload.get("min_trade_count_per_fold", DEFAULT_RANKING_MIN_TRADE_COUNT_PER_FOLD)
-        ),
-        min_fold_count=int(payload.get("min_fold_count", DEFAULT_RANKING_MIN_FOLD_COUNT)),
-        max_drawdown_cap=float(payload["max_drawdown_cap"]),
-        min_positive_fold_ratio=float(payload["min_positive_fold_ratio"]),
-        stress_slippage_bps=float(payload["stress_slippage_bps"]),
-        min_parameter_stability=float(payload["min_parameter_stability"]),
-        min_slippage_score=float(payload["min_slippage_score"]),
-    )
-
-
-def _projection_request(research_datasets: dict[str, object]) -> CandidateProjectionRequest:
-    payload = dict(research_datasets["projection_request"])
-    return CandidateProjectionRequest(
-        ranking_policy_id=str(research_datasets["ranking_policy"]["policy_id"]),
-        selection_policy=str(payload["selection_policy"]),
-        max_candidates_per_partition=int(payload["max_candidates_per_partition"]),
-        min_robust_score=float(payload["min_robust_score"]),
-        decision_lag_bars_max=int(payload["decision_lag_bars_max"]),
-    )
-
-
 RANKING_BACKTEST_RUN_COLUMNS = [
     "backtest_run_id",
     "campaign_run_id",
@@ -3161,222 +2773,6 @@ def _backtest_result_rows(
     return read_delta_table_rows(table_path)
 
 
-@asset(
-    group_name="research",
-    config_schema=_research_config_schema(),
-    deps=[
-        research_datasets,
-        research_indicator_frames,
-        research_derived_indicator_frames,
-        research_strategy_template_modules,
-    ],
-)
-def research_backtest_batches(context) -> dict[str, object]:
-    config = dict(context.op_execution_context.op_config)
-    research_datasets = _existing_research_backtest_context(config)
-    materialized_output_dir = Path(str(research_datasets["materialized_output_dir"]))
-    results_output_dir = Path(str(research_datasets["results_output_dir"]))
-    report = run_backtest_batch(
-        dataset_output_dir=materialized_output_dir,
-        indicator_output_dir=materialized_output_dir,
-        derived_indicator_output_dir=materialized_output_dir,
-        output_dir=results_output_dir,
-        request=_backtest_request_config(research_datasets),
-        engine_config=_engine_config(research_datasets),
-    )
-    row_counts = {
-        "research_strategy_search_specs": len(report["search_spec_rows"]),
-        "research_vbt_search_runs": len(report["search_run_rows"]),
-        "research_optimizer_studies": len(report["optimizer_study_rows"]),
-        "research_optimizer_trials": len(report["optimizer_trial_rows"]),
-        "research_vbt_param_results": len(report["param_result_rows"]),
-        "research_vbt_param_gate_events": len(report["gate_event_rows"]),
-        "research_vbt_ephemeral_indicator_cache": len(report["ephemeral_indicator_rows"]),
-        "research_strategy_promotion_events": len(report["promotion_event_rows"]),
-        "research_backtest_runs": len(report["run_rows"]),
-        "research_strategy_stats": len(report["stat_rows"]),
-        "research_trade_records": len(report["trade_rows"]),
-        "research_order_records": len(report["order_rows"]),
-        "research_drawdown_records": len(report["drawdown_rows"]),
-    }
-    return {
-        "backtest_batch": dict(report["backtest_batch"]),
-        "output_paths": dict(report["output_paths"]),
-        "row_counts": row_counts,
-        "results_output_dir": results_output_dir.as_posix(),
-    }
-
-
-@asset(group_name="research")
-def research_strategy_search_specs(
-    research_backtest_batches: dict[str, object],
-) -> dict[str, object]:
-    return _backtest_result_table_manifest(
-        research_backtest_batches, "research_strategy_search_specs"
-    )
-
-
-@asset(group_name="research")
-def research_vbt_search_runs(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_vbt_search_runs")
-
-
-@asset(group_name="research")
-def research_optimizer_studies(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_optimizer_studies")
-
-
-@asset(group_name="research")
-def research_optimizer_trials(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_optimizer_trials")
-
-
-@asset(group_name="research")
-def research_vbt_param_results(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_vbt_param_results")
-
-
-@asset(group_name="research")
-def research_vbt_param_gate_events(
-    research_backtest_batches: dict[str, object],
-) -> dict[str, object]:
-    return _backtest_result_table_manifest(
-        research_backtest_batches, "research_vbt_param_gate_events"
-    )
-
-
-@asset(group_name="research")
-def research_vbt_ephemeral_indicator_cache(
-    research_backtest_batches: dict[str, object],
-) -> dict[str, object]:
-    return _backtest_result_table_manifest(
-        research_backtest_batches, "research_vbt_ephemeral_indicator_cache"
-    )
-
-
-@asset(group_name="research")
-def research_strategy_promotion_events(
-    research_backtest_batches: dict[str, object],
-) -> dict[str, object]:
-    return _backtest_result_table_manifest(
-        research_backtest_batches, "research_strategy_promotion_events"
-    )
-
-
-@asset(group_name="research")
-def research_backtest_runs(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_backtest_runs")
-
-
-@asset(group_name="research")
-def research_strategy_stats(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_strategy_stats")
-
-
-@asset(group_name="research")
-def research_trade_records(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_trade_records")
-
-
-@asset(group_name="research")
-def research_order_records(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_order_records")
-
-
-@asset(group_name="research")
-def research_drawdown_records(research_backtest_batches: dict[str, object]) -> dict[str, object]:
-    return _backtest_result_table_manifest(research_backtest_batches, "research_drawdown_records")
-
-
-@asset(group_name="research")
-def research_strategy_rankings(
-    research_datasets: dict[str, object],
-    research_backtest_runs: dict[str, object],
-    research_strategy_stats: dict[str, object],
-    research_trade_records: dict[str, object],
-) -> dict[str, object]:
-    del research_backtest_runs
-    del research_strategy_stats
-    del research_trade_records
-    results_output_dir = Path(str(research_datasets["results_output_dir"]))
-    report = rank_backtest_results(
-        backtest_output_dir=results_output_dir,
-        output_dir=results_output_dir,
-        policy=_ranking_policy(research_datasets),
-    )
-    return _backtest_result_table_manifest(
-        {
-            "output_paths": report.get("output_paths", {}),
-            "row_counts": {
-                "research_strategy_rankings": len(report.get("ranking_rows", ())),
-                "research_strategy_evaluation_profiles": len(
-                    report.get("evaluation_profile_rows", ())
-                ),
-                "research_run_findings": len(report.get("finding_rows", ())),
-            },
-            "results_output_dir": results_output_dir.as_posix(),
-        },
-        "research_strategy_rankings",
-    )
-
-
-@asset(group_name="research")
-def research_strategy_evaluation_profiles(
-    research_datasets: dict[str, object],
-    research_strategy_rankings: dict[str, object],
-) -> dict[str, object]:
-    del research_strategy_rankings
-    table_path = (
-        Path(str(research_datasets["results_output_dir"]))
-        / "research_strategy_evaluation_profiles.delta"
-    )
-    return {
-        "table_name": "research_strategy_evaluation_profiles",
-        "table_path": table_path.as_posix(),
-        "row_count": count_delta_table_rows(table_path) if has_delta_log(table_path) else 0,
-        "has_delta_log": has_delta_log(table_path),
-    }
-
-
-@asset(
-    group_name="research",
-    config_schema=_research_config_schema(),
-    deps=[research_datasets, research_derived_indicator_frames, research_strategy_rankings],
-)
-def research_signal_candidates(context) -> dict[str, object]:
-    config = dict(context.op_execution_context.op_config)
-    research_datasets = _existing_research_backtest_context(config)
-    materialized_output_dir = Path(str(research_datasets["materialized_output_dir"]))
-    results_output_dir = Path(str(research_datasets["results_output_dir"]))
-    ranking_table_path = Path(str(research_datasets["output_paths"]["research_strategy_rankings"]))
-    projection_request = _projection_request(research_datasets)
-    if not has_delta_log(ranking_table_path):
-        raise RuntimeError(
-            "research_projection_job requires persisted research_strategy_rankings.delta; "
-            f"missing `_delta_log` at {ranking_table_path.as_posix()}"
-        )
-    ranking_rows = read_filtered_delta_table_rows(
-        ranking_table_path,
-        filters=[("ranking_policy_id", "=", projection_request.ranking_policy_id)],
-    )
-    report = project_runtime_candidates(
-        dataset_output_dir=materialized_output_dir,
-        indicator_output_dir=materialized_output_dir,
-        derived_indicator_output_dir=materialized_output_dir,
-        output_dir=results_output_dir,
-        request=projection_request,
-        ranking_rows=ranking_rows,
-        config=_engine_config(research_datasets),
-    )
-    candidate_path = Path(str(report["output_paths"]["research_signal_candidates"]))
-    return {
-        "table_name": "research_signal_candidates",
-        "table_path": candidate_path.as_posix(),
-        "row_count": len(report.get("candidate_rows", ())),
-        "has_delta_log": has_delta_log(candidate_path),
-    }
-
-
 def _row_count_for_campaign_table(
     *,
     table_name: str,
@@ -3438,10 +2834,6 @@ def _campaign_report_from_materialized_assets(
             table_path=table_path,
             campaign_context=campaign_context,
         )
-    findings_path = Path(str(output_paths["research_run_findings"]))
-    if has_delta_log(findings_path):
-        rows_by_table["research_run_findings"] = count_delta_table_rows(findings_path)
-        total_rows_by_table["research_run_findings"] = rows_by_table["research_run_findings"]
     return {
         "success": True,
         "strategy_space_id": str(
@@ -3516,16 +2908,12 @@ def _finalize_research_campaign_stage(
     registry_paths = _research_campaigns()._campaign_registry_output_paths(  # type: ignore[attr-defined]
         registry_root=registry_root
     )
-    index_paths = _research_campaigns()._publish_global_indices(  # type: ignore[attr-defined]
-        registry_root=registry_root,
-        results_root=results_root,
-    )
     duration_metrics = _research_campaigns()._build_duration_metrics(  # type: ignore[attr-defined]
         total_seconds=0.0,
         rows_by_table=dict(report.get("rows_by_table", {})),
         results_root=results_root,
     )
-    output_paths = {**dict(report["output_paths"]), **registry_paths, **index_paths}
+    output_paths = {**dict(report["output_paths"]), **registry_paths}
     result_digest = _research_campaigns()._build_result_digest(  # type: ignore[attr-defined]
         target_stage=target_stage,
         results_root=results_root,
@@ -3576,7 +2964,7 @@ def _finalize_research_campaign_stage(
             for table_name, path in dict(report["output_paths"]).items()
             if Path(str(path)).exists()
         },
-        registry_output_paths={**registry_paths, **index_paths},
+        registry_output_paths=registry_paths,
     )
     write_campaign_run(**success_run_record, status="success")
     summary = _research_campaigns()._build_terminal_summary(  # type: ignore[attr-defined]
@@ -3637,20 +3025,6 @@ def _campaign_job_selected_assets(job_name: str) -> list[str]:
             RESEARCH_CAMPAIGN_CONTEXT_ASSET,
             *RESEARCH_DATA_PREP_JOB_ASSETS,
             RESEARCH_CAMPAIGN_DATA_PREP_SUMMARY_ASSET,
-        ]
-    if job_name == STRATEGY_REGISTRY_REFRESH_JOB_NAME:
-        return [RESEARCH_CAMPAIGN_CONTEXT_ASSET, *STRATEGY_REGISTRY_REFRESH_EXECUTION_ASSETS]
-    if job_name == RESEARCH_BACKTEST_JOB_NAME:
-        return [
-            RESEARCH_CAMPAIGN_CONTEXT_ASSET,
-            *RESEARCH_BACKTEST_ASSETS,
-            RESEARCH_CAMPAIGN_BACKTEST_SUMMARY_ASSET,
-        ]
-    if job_name == RESEARCH_PROJECTION_JOB_NAME:
-        return [
-            RESEARCH_CAMPAIGN_CONTEXT_ASSET,
-            *RESEARCH_PROJECTION_ASSETS,
-            RESEARCH_CAMPAIGN_PROJECTION_SUMMARY_ASSET,
         ]
     return []
 
@@ -3779,34 +3153,6 @@ def research_campaign_data_prep_summary(
     )
 
 
-@asset(group_name="research")
-def research_campaign_backtest_summary(
-    research_campaign_context: dict[str, object],
-    research_strategy_evaluation_profiles: dict[str, object],
-) -> dict[str, object]:
-    del research_strategy_evaluation_profiles
-    return _finalize_research_campaign_stage(
-        campaign_context=research_campaign_context,
-        terminal_stage="backtest",
-        selected_assets=RESEARCH_BACKTEST_ASSETS,
-        materialized_assets=RESEARCH_BACKTEST_ASSETS,
-    )
-
-
-@asset(group_name="research")
-def research_campaign_projection_summary(
-    research_campaign_context: dict[str, object],
-    research_signal_candidates: dict[str, object],
-) -> dict[str, object]:
-    del research_signal_candidates
-    return _finalize_research_campaign_stage(
-        campaign_context=research_campaign_context,
-        terminal_stage="projection",
-        selected_assets=RESEARCH_PROJECTION_ASSETS,
-        materialized_assets=RESEARCH_PROJECTION_ASSETS,
-    )
-
-
 RESEARCH_ASSETS = (
     research_data_snapshot,
     research_campaign_context,
@@ -3826,29 +3172,7 @@ RESEARCH_ASSETS = (
     continuous_front_indicator_qc_observations,
     continuous_front_indicator_run_manifest,
     continuous_front_indicator_acceptance_report,
-    research_strategy_families,
-    research_strategy_templates,
-    research_strategy_template_modules,
-    research_backtest_batches,
-    research_strategy_search_specs,
-    research_vbt_search_runs,
-    research_optimizer_studies,
-    research_optimizer_trials,
-    research_vbt_param_results,
-    research_vbt_param_gate_events,
-    research_vbt_ephemeral_indicator_cache,
-    research_strategy_promotion_events,
-    research_backtest_runs,
-    research_strategy_stats,
-    research_trade_records,
-    research_order_records,
-    research_drawdown_records,
-    research_strategy_rankings,
-    research_strategy_evaluation_profiles,
-    research_signal_candidates,
     research_campaign_data_prep_summary,
-    research_campaign_backtest_summary,
-    research_campaign_projection_summary,
 )
 
 research_data_prep_job = define_asset_job(
@@ -3927,53 +3251,6 @@ moex_research_indicator_sidecar_job = define_asset_job(
         continuous_front_indicator_run_manifest,
         continuous_front_indicator_acceptance_report,
     ),
-)
-
-strategy_registry_refresh_job = define_asset_job(
-    name=STRATEGY_REGISTRY_REFRESH_JOB_NAME,
-    selection=AssetSelection.assets(
-        research_campaign_context,
-        research_datasets,
-        research_strategy_families,
-        research_strategy_templates,
-        research_strategy_template_modules,
-    ),
-    config=_research_campaign_job_config_mapping(STRATEGY_REGISTRY_REFRESH_JOB_NAME),
-)
-
-research_backtest_job = define_asset_job(
-    name=RESEARCH_BACKTEST_JOB_NAME,
-    selection=AssetSelection.assets(
-        research_campaign_context,
-        research_backtest_batches,
-        research_strategy_search_specs,
-        research_vbt_search_runs,
-        research_optimizer_studies,
-        research_optimizer_trials,
-        research_vbt_param_results,
-        research_vbt_param_gate_events,
-        research_vbt_ephemeral_indicator_cache,
-        research_strategy_promotion_events,
-        research_backtest_runs,
-        research_strategy_stats,
-        research_trade_records,
-        research_order_records,
-        research_drawdown_records,
-        research_strategy_rankings,
-        research_strategy_evaluation_profiles,
-        research_campaign_backtest_summary,
-    ),
-    config=_research_campaign_job_config_mapping(RESEARCH_BACKTEST_JOB_NAME),
-)
-
-research_projection_job = define_asset_job(
-    name=RESEARCH_PROJECTION_JOB_NAME,
-    selection=AssetSelection.assets(
-        research_campaign_context,
-        research_signal_candidates,
-        research_campaign_projection_summary,
-    ),
-    config=_research_campaign_job_config_mapping(RESEARCH_PROJECTION_JOB_NAME),
 )
 
 
@@ -4184,8 +3461,6 @@ def _should_start_research_after_moex_data_rebuild(run_config: object) -> bool:
 
 
 _RESEARCH_CONFIG_OP_CANDIDATES = (
-    "research_backtest_batches",
-    "research_signal_candidates",
     "research_datasets",
     "continuous_front_bars",
     "research_indicator_frames",
@@ -4860,9 +4135,6 @@ def research_data_prep_after_moex_data_rebuild_sensor(context):
     name=RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME,
     monitored_jobs=[
         research_data_prep_job,
-        strategy_registry_refresh_job,
-        research_backtest_job,
-        research_projection_job,
     ],
     default_status=DefaultSensorStatus.RUNNING,
     description=(
@@ -4907,9 +4179,7 @@ research_definitions = Definitions(
         moex_indicator_rebuild_job,
         moex_derived_indicator_rebuild_job,
         moex_research_indicator_sidecar_job,
-        strategy_registry_refresh_job,
         research_backtest_job,
-        research_projection_job,
     ],
     sensors=[research_campaign_failure_summary_sensor, research_worker_health_sensor],
 )
@@ -4925,19 +4195,13 @@ def assert_research_definitions_executable(definitions: Definitions | None = Non
         MOEX_INDICATOR_REBUILD_JOB_NAME: set(MOEX_INDICATOR_REBUILD_ASSETS),
         MOEX_DERIVED_INDICATOR_REBUILD_JOB_NAME: set(MOEX_DERIVED_INDICATOR_REBUILD_ASSETS),
         MOEX_RESEARCH_INDICATOR_SIDECAR_JOB_NAME: set(MOEX_RESEARCH_INDICATOR_SIDECAR_ASSETS),
-        STRATEGY_REGISTRY_REFRESH_JOB_NAME: {
-            RESEARCH_CAMPAIGN_CONTEXT_ASSET,
-            *STRATEGY_REGISTRY_REFRESH_EXECUTION_ASSETS,
-        },
         RESEARCH_BACKTEST_JOB_NAME: {
-            RESEARCH_CAMPAIGN_CONTEXT_ASSET,
-            *RESEARCH_BACKTEST_ASSETS,
-            RESEARCH_CAMPAIGN_BACKTEST_SUMMARY_ASSET,
-        },
-        RESEARCH_PROJECTION_JOB_NAME: {
-            RESEARCH_CAMPAIGN_CONTEXT_ASSET,
-            *RESEARCH_PROJECTION_ASSETS,
-            RESEARCH_CAMPAIGN_PROJECTION_SUMMARY_ASSET,
+            "research_campaign_context",
+            "research_strategy_registry",
+            "research_backtest_batches",
+            "research_strategy_rankings",
+            "research_strategy_evaluation_profiles",
+            "research_campaign_backtest_summary",
         },
     }
     job_names = {job.name for job in repository.get_all_jobs()}
@@ -4950,6 +4214,10 @@ def assert_research_definitions_executable(definitions: Definitions | None = Non
     for job_name, expected_assets in expected_by_job.items():
         job = repository.get_job(job_name)
         actual_nodes = set(job.graph.node_dict.keys())
+        if job_name == RESEARCH_BACKTEST_JOB_NAME and actual_nodes - expected_assets:
+            raise RuntimeError(
+                f"unexpected backtest operations: {sorted(actual_nodes - expected_assets)}"
+            )
         missing_nodes = sorted(expected_assets - actual_nodes)
         if missing_nodes:
             raise RuntimeError(

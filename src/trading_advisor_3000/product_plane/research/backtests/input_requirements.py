@@ -45,7 +45,7 @@ def loader_columns_for_search_specs(
         for column in spec.required_materialized_derived:
             _append_unique(derived_columns, column)
         for optional in spec.optional_indicator_plan:
-            if optional.source == "materialized_delta":
+            if optional.source == "materialized_duckdb":
                 _append_unique(indicator_columns, optional.alias)
         for payload in spec.required_inputs_by_clock.values():
             if not isinstance(payload, Mapping):

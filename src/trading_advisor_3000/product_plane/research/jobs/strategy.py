@@ -16,6 +16,8 @@ from dagster import (
     Out,
     Permissive,
     config_mapping,
+    in_process_executor,
+    job,
     op,
     resource,
 )
@@ -188,3 +190,101 @@ def research_backtest_context(context):
     state = context.resources.session
     state.start()
     state.event(context)
+
+
+@op(**_AFTER)
+def research_strategy_registry(context):
+    from ..backtests import store
+    from ..strategy_space import build_strategy_space
+
+    state = context.resources.session
+    state.space = build_strategy_space(state.cfg)
+    state.info["strategy_space_id"] = state.space.strategy_space_id
+    for name, rows in state.space.tables.items():
+        store.write(state.db, name, rows)
+    state.event(context)
+
+
+@op(**_AFTER)
+def research_backtest_batches(context):
+    from ..backtests import BacktestBatchRequest, run_backtest_batch, store
+    from ..backtests.engine import resolve_parameter_rows
+    from ..backtests.publication_money import published_money
+
+    state = context.resources.session
+    cfg = state.cfg
+    data, b, profiles = cfg["dataset"], cfg["backtest"], cfg["profiles"]
+    optimizer = cfg["strategy_space"].get("optimizer", {"engine": "grid"})
+    specs = state.space.search_specs
+    count = sum(
+        int(optimizer["n_trials"])
+        if optimizer.get("engine") == "optuna"
+        else len(resolve_parameter_rows(spec))
+        for spec in specs
+    )
+    request = BacktestBatchRequest(
+        campaign_run_id=state.info["campaign_run_id"],
+        strategy_space_id=state.space.strategy_space_id,
+        dataset_version=data["dataset_version"],
+        contour_id="pit_active_front",
+        indicator_set_version=profiles["indicator_set_version"],
+        derived_indicator_set_version=profiles["derived_indicator_set_version"],
+        search_specs=specs,
+        combination_count=count,
+        param_batch_size=b["param_batch_size"],
+        series_batch_size=b["series_batch_size"],
+        timeframe=b["backtest_timeframe"],
+        instrument_ids=tuple(data["instrument_ids"]),
+        optimizer_policy=optimizer,
+    )
+    with published_money(state.market):
+        report = run_backtest_batch(
+            market=state.market, request=request, engine_config=engine_config(b)
+        )
+    state.ranking_inputs = store.save_batch(state.db, report)
+    state.event(context)
+
+
+@op(**_AFTER)
+def research_strategy_rankings(context):
+    from ..backtests import RankingPolicy, rank_backtest_results, store
+    from ..backtests.publication_money import published_money
+
+    state = context.resources.session
+    policy = state.cfg["ranking_policy"].copy()
+    policy["metric_order"] = tuple(policy["metric_order"])
+    with published_money(state.market):
+        ranked = rank_backtest_results(**state.ranking_inputs, policy=RankingPolicy(**policy))
+    del state.ranking_inputs
+    store.write(state.db, "research_strategy_rankings", ranked["ranking_rows"])
+    store.write(state.db, "research_run_findings", ranked["finding_rows"])
+    store.write(
+        state.db, "research_strategy_evaluation_profiles", ranked["evaluation_profile_rows"]
+    )
+    state.event(context)
+
+
+@op(**_AFTER)
+def research_strategy_evaluation_profiles(context):
+    from ..backtests import store
+
+    state = context.resources.session
+    store.check_results(state.db)
+    state.event(context)
+
+
+@op(**_AFTER)
+def research_campaign_backtest_summary(context):
+    state = context.resources.session
+    state.finish()
+    state.event(context)
+
+
+@job(resource_defs={"session": session}, executor_def=in_process_executor, config=campaign_request)
+def research_backtest_job():
+    start = research_backtest_context.alias("research_campaign_context")()
+    registry = research_strategy_registry(after=start)
+    batch = research_backtest_batches(after=registry)
+    ranks = research_strategy_rankings(after=batch)
+    profiles = research_strategy_evaluation_profiles(after=ranks)
+    research_campaign_backtest_summary(after=profiles)

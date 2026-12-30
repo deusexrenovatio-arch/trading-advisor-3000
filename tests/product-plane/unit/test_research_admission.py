@@ -322,6 +322,21 @@ def test_retired_strategy_asset_helpers_cannot_implicitly_rebuild_data(name):
     assert not hasattr(research_assets, name)
 
 
+@pytest.mark.parametrize("operation", ["rebuild", "refresh"])
+def test_native_strategy_job_rejects_data_writer_operations(tmp_path, operation):
+    from trading_advisor_3000.dagster_defs import research_assets
+
+    with pytest.raises(ValueError, match="cannot request data preparation"):
+        research_assets.build_research_campaign_run_config(
+            dagster_job_name=research_assets.RESEARCH_BACKTEST_JOB_NAME,
+            campaign_config={"target_stage": "backtest"},
+            production=tmp_path / "production",
+            output=tmp_path / "results",
+            operation=operation,
+        )
+    assert not list(tmp_path.iterdir())
+
+
 def test_calendar_schedule_is_snapshot_bound_and_drift_rejects_before_native_call(admitted_chain):
     import json
 
