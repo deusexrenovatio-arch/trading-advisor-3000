@@ -3,10 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from pathlib import Path
 from time import perf_counter
+from typing import TYPE_CHECKING
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_rows
 from trading_advisor_3000.product_plane.research.io.cache import ResearchFrameCache
 from trading_advisor_3000.product_plane.research.io.loaders import (
     ResearchSliceRequest,
@@ -27,7 +26,10 @@ from .engine import (
 )
 from .input_requirements import loader_columns_for_search_specs
 from .money import current_money_model_version, require_margin_dataset
-from .results import backtest_store_contract, write_backtest_artifacts
+from .publication_money import HISTORY_START, historical_window, verify_execution
+
+if TYPE_CHECKING:
+    from ..market import Market
 
 
 def _stable_hash(text: str) -> str:
@@ -56,12 +58,13 @@ def _dedupe_validation_fold_rows(rows: list[dict[str, object]]) -> list[dict[str
 
 
 def _load_dataset_manifest(
-    *, output_dir: Path, dataset_version: str, contour_id: str = "native_tradable"
+    *, market: Market, dataset_version: str, contour_id: str = "native_tradable"
 ) -> dict[str, object]:
-    rows = read_delta_table_rows(
-        output_dir / "research_datasets.delta",
-        filters=[("dataset_version", "=", dataset_version), ("contour_id", "=", contour_id)],
-    )
+    rows = market.db.execute(
+        "SELECT split_params_json FROM research_datasets "
+        "WHERE dataset_version = ? AND contour_id = ? LIMIT 2",
+        [dataset_version, contour_id],
+    ).fetchall()
     if not rows:
         raise ValueError(
             f"materialized research dataset `{dataset_version}` / `{contour_id}` is missing"
@@ -70,7 +73,7 @@ def _load_dataset_manifest(
         raise ValueError(
             f"materialized research dataset `{dataset_version}` / `{contour_id}` is not unique"
         )
-    return dict(rows[0])
+    return {"split_params_json": rows[0][0]}
 
 
 def _spec_execution_timeframe(spec: StrategyFamilySearchSpec, fallback: str = "15m") -> str:
@@ -246,20 +249,15 @@ def build_ephemeral_strategy_space(
 
 def run_backtest_batch(
     *,
-    dataset_output_dir: Path,
-    indicator_output_dir: Path,
-    derived_indicator_output_dir: Path,
-    output_dir: Path,
+    market: Market,
     request: BacktestBatchRequest,
     engine_config: BacktestEngineConfig | None = None,
-    strategy_registry: StrategyRegistry | None = None,
     cache: ResearchFrameCache | None = None,
 ) -> dict[str, object]:
     require_margin_dataset(request.dataset_version)
-    del strategy_registry
     engine_config = engine_config or BacktestEngineConfig()
     dataset_manifest = _load_dataset_manifest(
-        output_dir=dataset_output_dir,
+        market=market,
         dataset_version=request.dataset_version,
         contour_id=request.contour_id,
     )
@@ -268,9 +266,7 @@ def run_backtest_batch(
     ) or _manifest_split_windows(dataset_manifest)
     input_columns = loader_columns_for_search_specs(request.search_specs)
     series_frames, cache_id, cache_hit = load_backtest_frames(
-        dataset_output_dir=dataset_output_dir,
-        indicator_output_dir=indicator_output_dir,
-        derived_indicator_output_dir=derived_indicator_output_dir,
+        market=market,
         request=ResearchSliceRequest(
             dataset_version=request.dataset_version,
             contour_id=request.contour_id,
@@ -285,7 +281,8 @@ def run_backtest_batch(
         ),
         cache=cache,
     )
-    selected_series = list(series_frames)
+    selected_series = historical_window(series_frames)
+    verify_execution(market, selected_series, request.dataset_version)
     if not selected_series:
         raise ValueError("no materialized research series matched the backtest request")
 
@@ -351,31 +348,16 @@ def run_backtest_batch(
         "series_count": len(selected_series),
         "cache_id": cache_id,
         "cache_hit": 1 if cache_hit else 0,
+        "money_model_version": current_money_model_version(),
+        "money_history_start": HISTORY_START,
+        "uses_future_margin": True,
+        "projection_allowed": False,
         "duration_seconds": round(duration_seconds, 6),
         "evaluations_per_second": round(request.combination_count / duration_seconds, 6),
         "run_rows_per_second": round(len(all_run_rows) / duration_seconds, 6),
         "trade_rows_per_second": round(len(all_trade_rows) / duration_seconds, 6),
         "created_at": all_stat_rows[0]["created_at"] if all_stat_rows else "1970-01-01T00:00:00Z",
     }
-    output_paths = write_backtest_artifacts(
-        output_dir=output_dir,
-        batch_rows=[batch_row],
-        search_spec_rows=all_search_spec_rows,
-        search_run_rows=all_search_run_rows,
-        optimizer_study_rows=all_optimizer_study_rows,
-        optimizer_trial_rows=all_optimizer_trial_rows,
-        optimizer_selection_rows=all_optimizer_selection_rows,
-        validation_fold_rows=_dedupe_validation_fold_rows(all_validation_fold_rows),
-        param_result_rows=all_param_result_rows,
-        gate_event_rows=all_gate_rows,
-        ephemeral_indicator_rows=[],
-        promotion_event_rows=[],
-        run_rows=all_run_rows,
-        stat_rows=all_stat_rows,
-        trade_rows=all_trade_rows,
-        order_rows=all_order_rows,
-        drawdown_rows=all_drawdown_rows,
-    )
     return {
         "backtest_batch": batch_row,
         "search_spec_rows": all_search_spec_rows,
@@ -395,8 +377,6 @@ def run_backtest_batch(
         "drawdown_rows": all_drawdown_rows,
         "cache_id": cache_id,
         "cache_hit": cache_hit,
-        "delta_manifest": backtest_store_contract(),
-        "output_paths": output_paths,
     }
 
 

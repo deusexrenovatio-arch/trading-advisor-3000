@@ -43,7 +43,7 @@ from .ranking import RankingPolicy, default_ranking_policy, score_optimizer_tria
 
 PRICE_INPUTS = ("open", "high", "low", "close")
 INDICATOR_SOURCE_PRIORITY = (
-    "materialized_delta",
+    "materialized_duckdb",
     "vbt_builtin",
     "vbt_indicator_factory_numba",
     "vbt_indicator_factory_talib",
@@ -109,7 +109,7 @@ def _input_aliases(values: Iterable[object]) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class IndicatorInputPlan:
     alias: str
-    source: str = "materialized_delta"
+    source: str = "materialized_duckdb"
     missing_policy: str = "materialized_required"
     params: Mapping[str, object] = field(default_factory=dict)
     provider: str | None = None
@@ -135,7 +135,7 @@ class IndicatorInputPlan:
         if isinstance(payload, Mapping):
             return cls(
                 alias=_input_alias(payload),
-                source=str(payload.get("source", "materialized_delta")),
+                source=str(payload.get("source", "materialized_duckdb")),
                 missing_policy=str(payload.get("missing_policy", "materialized_required")),
                 params=dict(payload.get("params", {}))
                 if isinstance(payload.get("params", {}), Mapping)

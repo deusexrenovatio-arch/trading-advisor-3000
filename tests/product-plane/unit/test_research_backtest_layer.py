@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import pytest
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import write_delta_table_rows
 from trading_advisor_3000.product_plane.research.backtests import (
     BacktestBatchRequest,
     backtest_store_contract,
@@ -23,16 +23,12 @@ from trading_advisor_3000.product_plane.research.backtests.engine import (
 from trading_advisor_3000.product_plane.research.backtests.input_requirements import (
     loader_columns_for_search_specs,
 )
-from trading_advisor_3000.product_plane.research.datasets import research_dataset_store_contract
-from trading_advisor_3000.product_plane.research.derived_indicators import (
-    research_derived_indicator_store_contract,
-)
-from trading_advisor_3000.product_plane.research.indicators import indicator_store_contract
 from trading_advisor_3000.product_plane.research.io import loaders
 from trading_advisor_3000.product_plane.research.io.loaders import (
     ResearchSeriesFrame,
     ResearchSliceRequest,
 )
+from trading_advisor_3000.product_plane.research.market import Market
 from trading_advisor_3000.product_plane.research.strategies import build_strategy_registry
 from trading_advisor_3000.product_plane.research.strategies.spec import (
     StrategyParameter,
@@ -402,171 +398,39 @@ def test_execution_frame_never_uses_adjusted_prices_when_native_quotes_are_missi
     assert signal["close"].tolist() == [100.0]
 
 
-def test_backtest_loader_uses_native_delta_projection_without_python_row_reload(
-    tmp_path: Path,
-) -> None:
-    materialized = tmp_path / "materialized"
-    dataset_contract = research_dataset_store_contract()
-    indicator_contract = indicator_store_contract()
-    derived_contract = research_derived_indicator_store_contract()
-    write_delta_table_rows(
-        table_path=materialized / "research_datasets.delta",
-        columns=dataset_contract["research_datasets"]["columns"],
-        rows=[
-            {
-                "dataset_version": "dataset-v1",
-                "contour_id": "native_tradable",
-                "dataset_name": "dataset",
-                "source_table": "canonical_bars",
-                "series_mode": "contract",
-                "universe_id": "universe-v1",
-                "timeframes_json": ["15m"],
-                "base_timeframe": "15m",
-                "start_ts": "2026-04-01T10:00:00Z",
-                "end_ts": "2026-04-01T10:15:00Z",
-                "warmup_bars": 0,
-                "split_method": "holdout",
-                "split_params_json": {},
-                "bars_hash": "BARS",
-                "created_at": "2026-04-01T10:00:00Z",
-                "code_version": "test",
-                "notes_json": {},
-                "source_tables": ["canonical_bars"],
-                "continuous_front_policy": {},
-                "lineage_key": "dataset-v1",
-            }
-        ],
-    )
-    write_delta_table_rows(
-        table_path=materialized / "research_bar_views.delta",
-        columns=dataset_contract["research_bar_views"]["columns"],
-        rows=[
-            {
-                "dataset_version": "dataset-v1",
-                "contour_id": "native_tradable",
-                "contract_id": "BR-6.26",
-                "instrument_id": "FUT_BR",
-                "timeframe": "15m",
-                "ts": "2026-04-01T10:00:00Z",
-                "open": 99.0,
-                "high": 101.0,
-                "low": 98.5,
-                "close": 100.0,
-                "volume": 10_000,
-                "open_interest": 20_000,
-                "session_date": "2026-04-01",
-                "session_open_ts": "2026-04-01T07:00:00Z",
-                "session_close_ts": "2026-04-01T21:00:00Z",
-                "execution_min_step": 0.05,
-                "execution_fx_rate_to_rub": 83.4818,
-                "execution_last_settle_price": 99.95,
-                "bar_usage_flags": 5,
-                "active_contract_id": "BR-6.26",
-                "bar_index": 0,
-                "slice_role": "analysis",
-            },
-            {
-                "dataset_version": "dataset-v1",
-                "contour_id": "native_tradable",
-                "contract_id": "BR-6.26",
-                "instrument_id": "FUT_BR",
-                "timeframe": "15m",
-                "ts": "2026-04-01T10:15:00Z",
-                "open": 100.0,
-                "high": 102.0,
-                "low": 99.5,
-                "close": 101.0,
-                "volume": 11_000,
-                "open_interest": 20_100,
-                "session_date": "2026-04-01",
-                "session_open_ts": "2026-04-01T07:00:00Z",
-                "session_close_ts": "2026-04-01T21:00:00Z",
-                "active_contract_id": "BR-6.26",
-                "bar_index": 1,
-                "slice_role": "warmup",
-            },
-            {
-                "dataset_version": "dataset-v1",
-                "contour_id": "pit_active_front",
-                "contract_id": "BR-7.26",
-                "instrument_id": "FUT_BR",
-                "timeframe": "15m",
-                "ts": "2026-04-01T10:00:00Z",
-                "open": 200.0,
-                "high": 201.0,
-                "low": 199.0,
-                "close": 200.5,
-                "volume": 21_000,
-                "open_interest": 30_100,
-                "session_date": "2026-04-01",
-                "session_open_ts": "2026-04-01T07:00:00Z",
-                "session_close_ts": "2026-04-01T21:00:00Z",
-                "active_contract_id": "BR-7.26",
-                "series_id": "FUT_BR",
-                "series_mode": "continuous_front",
-                "bar_index": 0,
-                "slice_role": "analysis",
-            },
-        ],
-    )
-    write_delta_table_rows(
-        table_path=materialized / "research_indicator_frames.delta",
-        columns=indicator_contract["research_indicator_frames"]["columns"],
-        rows=[
-            {
-                "dataset_version": "dataset-v1",
-                "contour_id": "native_tradable",
-                "series_mode": "contract",
-                "series_id": "BR-6.26",
-                "indicator_set_version": "indicators-v1",
-                "profile_version": "core_v1",
-                "contract_id": "BR-6.26",
-                "instrument_id": "FUT_BR",
-                "timeframe": "15m",
-                "ts": "2026-04-01T10:00:00Z",
-                "rsi_14": 42.0,
-                "atr_14": 1.5,
-                "ema_10": 100.0,
-                "source_bars_hash": "SRC",
-                "row_count": 2,
-                "warmup_span": 0,
-                "null_warmup_span": 0,
-                "created_at": "2026-04-01T10:00:00Z",
-            }
-        ],
-    )
-    write_delta_table_rows(
-        table_path=materialized / "research_derived_indicator_frames.delta",
-        columns=derived_contract["research_derived_indicator_frames"]["columns"],
-        rows=[
-            {
-                "dataset_version": "dataset-v1",
-                "contour_id": "native_tradable",
-                "series_mode": "contract",
-                "series_id": "BR-6.26",
-                "indicator_set_version": "indicators-v1",
-                "derived_indicator_set_version": "derived-v1",
-                "profile_version": "core_v1",
-                "contract_id": "BR-6.26",
-                "instrument_id": "FUT_BR",
-                "timeframe": "15m",
-                "ts": "2026-04-01T10:00:00Z",
-                "distance_to_session_vwap": -0.25,
-                "rolling_high_20": 102.0,
-                "source_bars_hash": "SRC",
-                "source_indicators_hash": "IND",
-                "row_count": 2,
-                "warmup_span": 0,
-                "null_warmup_span": 0,
-                "created_at": "2026-04-01T10:00:00Z",
-            }
-        ],
-    )
+@pytest.fixture
+def market(tmp_path: Path):
+    market = Market(tmp_path)
+    market.identity = {"revision": 20}
+    market.pin = "historical-go-v1-" + "0" * 64
+    with duckdb.connect() as db:
+        market.db = db
+        yield market
 
+
+def test_backtest_loader_projects_only_required_duckdb_columns(market: Market) -> None:
+    market.db.execute("""
+        CREATE TABLE research_datasets AS
+        SELECT 'dataset-v1' dataset_version, 'native_tradable' contour_id, 'contract' series_mode;
+        CREATE TABLE research_bar_views AS
+        SELECT d.*, 'BR-6.26' contract_id, contract_id series_id, 'FUT_BR' instrument_id,
+            '15m' timeframe, TIMESTAMPTZ '2026-04-01 10:00:00+00' + i * INTERVAL '15m' ts,
+            99 open, 101 high, 98.5 low, 100+i close, 10000 volume, 0.05 execution_min_step,
+            close native_close, close execution_close, 1 execution_step_price_rub,
+            83.4818::DOUBLE execution_fx_rate_to_rub, 99.95::DOUBLE execution_last_settle_price,
+            5 bar_usage_flags, IF(i = 0, 'analysis', 'warmup') slice_role
+        FROM research_datasets d, range(2) t(i);
+        INSERT INTO research_bar_views BY NAME
+        SELECT * REPLACE('pit_active_front' AS contour_id, 200 AS close) FROM research_bar_views;
+        CREATE TABLE research_indicator_frames AS
+        SELECT *, 'indicators-v1' indicator_set_version, 42 rsi_14, 1.5 atr_14, 100 ema_10
+        FROM research_bar_views;
+        CREATE TABLE research_derived_indicator_frames AS
+        SELECT *, 'derived-v1' derived_indicator_set_version, -0.25 distance_to_session_vwap,
+               102 rolling_high_20 FROM research_indicator_frames;
+    """)
     frames, _, cache_hit = loaders.load_backtest_frames(
-        dataset_output_dir=materialized,
-        indicator_output_dir=materialized,
-        derived_indicator_output_dir=materialized,
+        market=market,
         request=ResearchSliceRequest(
             dataset_version="dataset-v1",
             contour_id="native_tradable",
@@ -593,7 +457,8 @@ def test_backtest_loader_uses_native_delta_projection_without_python_row_reload(
     assert execution["bar_usage_flags"].tolist() == [5]
     assert execution["volume"].tolist() == [10_000]
     assert frame["close"].tolist() == [100.0]
-    assert {"close", "rsi_14", "distance_to_session_vwap"} <= set(frame.columns)
+    assert frame["rsi_14"].tolist() == [42]
+    assert frame["distance_to_session_vwap"].tolist() == [-0.25]
     assert {
         "open",
         "high",
@@ -608,83 +473,20 @@ def test_backtest_loader_uses_native_delta_projection_without_python_row_reload(
     }.isdisjoint(frame.columns)
 
 
-def test_backtest_loader_fails_closed_on_duplicate_pit_active_front_keys(
-    tmp_path: Path,
-) -> None:
-    materialized = tmp_path / "materialized"
-    dataset_contract = research_dataset_store_contract()
-    write_delta_table_rows(
-        table_path=materialized / "research_datasets.delta",
-        columns=dataset_contract["research_datasets"]["columns"],
-        rows=[
-            {
-                "dataset_version": "dataset-cf-v1",
-                "contour_id": "pit_active_front",
-                "dataset_name": "dataset",
-                "source_table": "continuous_front_bars",
-                "series_mode": "continuous_front",
-                "universe_id": "universe-v1",
-                "timeframes_json": ["15m"],
-                "base_timeframe": "15m",
-                "start_ts": "2026-06-08T20:00:00Z",
-                "end_ts": "2026-06-17T07:30:00Z",
-                "warmup_bars": 0,
-                "split_method": "holdout",
-                "split_params_json": {},
-                "bars_hash": "BARS",
-                "created_at": "2026-06-17T08:00:00Z",
-                "code_version": "test",
-                "notes_json": {},
-                "source_tables": ["continuous_front_bars"],
-                "continuous_front_policy": {
-                    "roll_policy_version": "front_calendar_expiry_t2_session_0900_2350_v1",
-                    "adjustment_policy_version": "backward_current_anchor_additive_v1",
-                },
-                "lineage_key": "dataset-cf-v1",
-            }
-        ],
-    )
-    base_bar = {
-        "dataset_version": "dataset-cf-v1",
-        "contour_id": "pit_active_front",
-        "instrument_id": "FUT_BR",
-        "timeframe": "15m",
-        "ts": "2026-06-17T07:30:00Z",
-        "open": 100.0,
-        "high": 101.0,
-        "low": 99.0,
-        "close": 100.5,
-        "volume": 1000,
-        "open_interest": 2000,
-        "series_mode": "continuous_front",
-        "series_id": "FUT_BR",
-        "slice_role": "analysis",
-        "bar_index": 0,
-    }
-    write_delta_table_rows(
-        table_path=materialized / "research_bar_views.delta",
-        columns=dataset_contract["research_bar_views"]["columns"],
-        rows=[
-            {
-                **base_bar,
-                "contract_id": "BR-6.26",
-                "active_contract_id": "BR-6.26",
-                "roll_epoch": 50,
-            },
-            {
-                **base_bar,
-                "contract_id": "BR-7.26",
-                "active_contract_id": "BR-7.26",
-                "roll_epoch": 0,
-            },
-        ],
-    )
-
+def test_backtest_loader_fails_closed_on_duplicate_pit_active_front_keys(market: Market) -> None:
+    market.db.execute("""
+        CREATE TABLE research_datasets AS
+        SELECT 'dataset-cf-v1' dataset_version, 'pit_active_front' contour_id,
+               'continuous_front' series_mode;
+        CREATE TABLE research_bar_views AS
+        SELECT d.*, 'FUT_BR' instrument_id, 'FUT_BR' series_id, '15m' timeframe,
+            TIMESTAMPTZ '2026-06-17 07:30:00+00' ts, 'analysis' slice_role, 100.5 close,
+            contract_id, contract_id active_contract_id, roll_epoch
+        FROM research_datasets d, (VALUES ('BR-6.26',50),('BR-7.26',0)) k(contract_id,roll_epoch)
+    """)
     with pytest.raises(ValueError, match="research_bar_views.*duplicate_key_count=1"):
         loaders.load_backtest_frames(
-            dataset_output_dir=materialized,
-            indicator_output_dir=materialized,
-            derived_indicator_output_dir=materialized,
+            market=market,
             request=ResearchSliceRequest(
                 dataset_version="dataset-cf-v1",
                 indicator_set_version="indicators-v1",

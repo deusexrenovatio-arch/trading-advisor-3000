@@ -10,6 +10,7 @@ from trading_advisor_3000.product_plane.research.backtests import (
     ranking,
     results,
 )
+from trading_advisor_3000.product_plane.research.market import Market
 from trading_advisor_3000.product_plane.research.strategies import build_strategy_registry
 
 HIST = "historical-go-v1-" + "a" * 64
@@ -48,21 +49,13 @@ def _request(version):
     )
 
 
-def _paths(root):
-    return dict(
-        dataset_output_dir=root,
-        indicator_output_dir=root,
-        derived_indicator_output_dir=root,
-        output_dir=root,
-    )
-
-
 def test_offline_dataset_is_reserved_before_any_io_or_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(batch_runner, "_load_dataset_manifest", lambda **kw: pytest.fail("read"))
+    market = Market(tmp_path)
 
     def reject(version):
         with pytest.raises(ValueError, match="dataset_version"):
-            batch_runner.run_backtest_batch(**_paths(tmp_path), request=_request(version))
+            batch_runner.run_backtest_batch(market=market, request=_request(version))
 
     reject(HIST)
     with money.historical_margin_run(HIST):
@@ -140,11 +133,22 @@ def test_identity_and_projection_even_when_policy_passes(tmp_path):
         assert historical[2] is False and historical[1] != strict[1]
         with pytest.raises(ValueError, match="historical"):
             projection.project_runtime_candidates(
-                **_paths(tmp_path), request=projection.CandidateProjectionRequest(), ranking_rows=[]
+                market=Market(tmp_path),
+                request=projection.CandidateProjectionRequest(),
+                ranking_rows=[],
             )
     with money.historical_margin_run(OTHER):
         assert ids_and_gate(_request(OTHER))[1] != historical[1]
     with pytest.raises(ValueError, match="dataset_version"):
         results.require_current_money(
             [dict(dataset_version=HIST, money_model_version=money.MONEY_MODEL_VERSION)]
+        )
+
+
+def test_published_historical_market_cannot_project_outside_money_context(tmp_path):
+    market = Market(tmp_path)
+    market.pin = HIST
+    with pytest.raises(ValueError, match="historical"):
+        projection.project_runtime_candidates(
+            market=market, request=projection.CandidateProjectionRequest(), ranking_rows=[]
         )

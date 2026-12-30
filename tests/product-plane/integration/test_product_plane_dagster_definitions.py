@@ -21,8 +21,6 @@ from trading_advisor_3000.dagster_defs import (
     RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME,
     RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME,
     RESEARCH_DATA_PREP_JOB_NAME,
-    RESEARCH_PROJECTION_JOB_NAME,
-    STRATEGY_REGISTRY_REFRESH_JOB_NAME,
     assert_product_plane_definitions_executable,
     build_product_plane_definitions,
 )
@@ -45,9 +43,9 @@ def test_product_plane_definitions_expose_regular_data_rebuild_jobs_and_cascade_
     assert MOEX_INDICATOR_REBUILD_JOB_NAME in job_names
     assert MOEX_DERIVED_INDICATOR_REBUILD_JOB_NAME in job_names
     assert MOEX_RESEARCH_INDICATOR_SIDECAR_JOB_NAME in job_names
-    assert STRATEGY_REGISTRY_REFRESH_JOB_NAME in job_names
+    assert "strategy_registry_refresh_job" not in job_names
     assert RESEARCH_BACKTEST_JOB_NAME in job_names
-    assert RESEARCH_PROJECTION_JOB_NAME in job_names
+    assert "research_projection_job" not in job_names
     assert RESEARCH_BACKTEST_JOB_NAME not in PRODUCT_PLANE_NIGHTLY_JOB_NAMES
 
     schedule_names = {schedule.name for schedule in repository.schedule_defs}

@@ -11,8 +11,6 @@ from dagster import build_op_context
 from trading_advisor_3000.dagster_defs import (
     RESEARCH_BACKTEST_JOB_NAME,
     RESEARCH_DATA_PREP_JOB_NAME,
-    RESEARCH_PROJECTION_JOB_NAME,
-    STRATEGY_REGISTRY_REFRESH_JOB_NAME,
     build_product_plane_definitions,
     research_asset_specs,
     research_assets,
@@ -25,10 +23,8 @@ from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
 from trading_advisor_3000.product_plane.data_plane.moex.economics import (
     moex_economics_store_contract,
 )
-from trading_advisor_3000.product_plane.research import campaigns
 from trading_advisor_3000.product_plane.research.backtests.results import (
     backtest_store_contract,
-    results_store_contract,
 )
 from trading_advisor_3000.product_plane.research.continuous_front import (
     continuous_front_store_contract,
@@ -158,23 +154,6 @@ def _campaign_payload(tmp_path: Path, *, target_stage: str = "backtest") -> dict
     }
 
 
-def _seed_reusable_campaign_materialization(payload: dict[str, object]) -> None:
-    normalized = campaigns.normalize_campaign_config(
-        repo_root=Path(__file__).resolve().parents[3],
-        raw=payload,
-    )
-    materialized_root = Path(str(normalized["materialized_root"]))
-    materialized_root.mkdir(parents=True, exist_ok=True)
-    for table_name in campaigns.DATA_PREP_TABLES:
-        log_dir = materialized_root / f"{table_name}.delta" / "_delta_log"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        (log_dir / "00000000000000000000.json").write_text("{}", encoding="utf-8")
-    (materialized_root / campaigns.MATERIALIZATION_LOCK_FILENAME).write_text(
-        json.dumps({"materialization_key": campaigns.build_materialization_key(normalized)}),
-        encoding="utf-8",
-    )
-
-
 def _stub_existing_research_context(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -243,53 +222,32 @@ def test_research_jobs_use_campaign_context_and_strict_stage_surfaces() -> None:
     repository = build_product_plane_definitions().get_repository_def()
 
     data_prep_nodes = set(repository.get_job(RESEARCH_DATA_PREP_JOB_NAME).graph.node_dict)
-    registry_nodes = set(repository.get_job(STRATEGY_REGISTRY_REFRESH_JOB_NAME).graph.node_dict)
     backtest_nodes = set(repository.get_job(RESEARCH_BACKTEST_JOB_NAME).graph.node_dict)
-    projection_nodes = set(repository.get_job(RESEARCH_PROJECTION_JOB_NAME).graph.node_dict)
-
     assert "research_campaign_context" in data_prep_nodes
-    assert "research_campaign_context" in registry_nodes
-    assert "research_campaign_context" in backtest_nodes
-    assert "research_campaign_context" in projection_nodes
     assert "research_campaign_data_prep_summary" in data_prep_nodes
-    assert "research_campaign_backtest_summary" in backtest_nodes
-    assert "research_campaign_projection_summary" in projection_nodes
-
-    forbidden_backtest_upstream = {
-        "research_datasets",
-        "research_indicator_frames",
-        "research_derived_indicator_frames",
-    }
-    assert forbidden_backtest_upstream.isdisjoint(backtest_nodes)
-    assert "research_backtest_batches" in backtest_nodes
+    assert backtest_nodes.intersection(data_prep_nodes) == {"research_campaign_context"}
+    assert "research_strategy_registry" in backtest_nodes
     assert "research_strategy_rankings" in backtest_nodes
-
-    forbidden_projection_upstream = {
-        *forbidden_backtest_upstream,
-        "research_backtest_batches",
-        "research_strategy_rankings",
-    }
-    assert forbidden_projection_upstream.isdisjoint(projection_nodes)
-    assert "research_signal_candidates" in projection_nodes
+    assert "research_campaign_backtest_summary" in backtest_nodes
+    assert not backtest_nodes.intersection(research_assets.RESEARCH_DATA_PREP_ASSETS)
 
 
-def test_research_campaign_run_config_carries_context_without_data_prep_upstream(
-    tmp_path: Path,
-) -> None:
-    campaign_payload = _campaign_payload(tmp_path, target_stage="backtest")
-    _seed_reusable_campaign_materialization(campaign_payload)
-
-    run_config = research_assets.build_research_campaign_run_config(
-        campaign_config=campaign_payload,
-        repo_root=Path(__file__).resolve().parents[3],
+@pytest.mark.parametrize("inline", [False, True])
+def test_native_campaign_config_has_no_data_prep_upstream(tmp_path: Path, inline: bool) -> None:
+    campaign = _campaign_payload(tmp_path, target_stage="backtest")
+    source = tmp_path / "market"
+    out = tmp_path / "run"
+    payload = {"campaign_config": campaign} if inline else {"campaign_config_path": "test.yaml"}
+    config = research_assets.build_research_campaign_run_config(
+        **payload, production=source, output=out, repo_root=tmp_path
     )
-
-    assert set(run_config["ops"]) == {"research_campaign_context", "research_backtest_batches"}
-    context_config = run_config["ops"]["research_campaign_context"]["config"]
-    assert context_config["campaign_config"]["target_stage"] == "backtest"
-    assert "research_datasets" not in run_config["ops"]
-    assert "research_indicator_frames" not in run_config["ops"]
-    assert "research_derived_indicator_frames" not in run_config["ops"]
+    expected = (
+        {"campaign_config": campaign}
+        if inline
+        else {"campaign_config_path": str(tmp_path / "test.yaml")}
+    )
+    assert config == {"production": str(source), "output": str(out), **expected}
+    assert not list(tmp_path.iterdir())
 
 
 def test_research_campaign_job_config_mapping_expands_context_config(tmp_path: Path) -> None:
@@ -393,29 +351,29 @@ def test_research_config_schema_keeps_volume_profile_keys_optional() -> None:
     assert schema["volume_profile_tick_size_by_instrument"].is_required is False
     assert schema["volume_profile_tick_size_by_instrument"].default_value == {}
     assert "start_strategy_cascade" not in schema
+    assert "prepare_strategy_space" not in schema
 
 
 def test_research_run_config_propagates_money_policy_to_engine(tmp_path: Path) -> None:
-    config = _full_research_config(
-        tmp_path,
+    from trading_advisor_3000.product_plane.research.jobs.strategy import engine_config
+
+    config = _campaign_payload(tmp_path)["backtest"]
+    config.update(
         sizing_mode="risk_per_trade",
         risk_per_trade_pct=0.02,
         max_contracts=7,
         max_margin_fraction=0.4,
         commission_per_contract=3.5,
+        slippage_bps=0.0,
         slippage_ticks=1.25,
     )
-
-    engine_config = research_assets._engine_config(  # type: ignore[attr-defined]
-        {"engine_config": config}
-    )
-
-    assert engine_config.sizing_mode == "risk_per_trade"
-    assert engine_config.risk_per_trade_pct == 0.02
-    assert engine_config.max_contracts == 7
-    assert engine_config.max_margin_fraction == 0.4
-    assert engine_config.commission_per_contract == 3.5
-    assert engine_config.slippage_ticks == 1.25
+    engine = engine_config(config)
+    assert engine.sizing_mode == "risk_per_trade"
+    assert engine.risk_per_trade_pct == 0.02
+    assert engine.max_contracts == 7
+    assert engine.max_margin_fraction == 0.4
+    assert engine.commission_per_contract == 3.5
+    assert engine.slippage_ticks == 1.25
 
 
 def test_research_run_config_uses_volume_profile_defaults_for_falsy_inputs(
@@ -929,134 +887,17 @@ def test_backtest_ranking_inputs_use_projected_delta_columns_without_row_reload(
     ]
 
 
-def test_dagster_backtest_handoff_passes_delta_manifests_into_ranking(
-    tmp_path, monkeypatch
-) -> None:
-    results_dir = tmp_path / "results"
-    ranking_path = results_dir / "research_strategy_rankings.delta"
-    for table_name in (
-        "research_backtest_runs",
-        "research_strategy_stats",
-        "research_trade_records",
-        "research_strategy_rankings",
-        "research_strategy_evaluation_profiles",
-    ):
-        (results_dir / f"{table_name}.delta" / "_delta_log").mkdir(parents=True, exist_ok=True)
-
-    batch_manifest = {
-        "output_paths": {
-            "research_backtest_runs": (results_dir / "research_backtest_runs.delta").as_posix(),
-            "research_strategy_stats": (results_dir / "research_strategy_stats.delta").as_posix(),
-            "research_trade_records": (results_dir / "research_trade_records.delta").as_posix(),
-        },
-        "row_counts": {
-            "research_backtest_runs": 6_135,
-            "research_strategy_stats": 6_135,
-            "research_trade_records": 443_028,
-        },
-        "results_output_dir": results_dir.as_posix(),
-    }
-    run_manifest = research_assets.research_backtest_runs(batch_manifest)
-    stat_manifest = research_assets.research_strategy_stats(batch_manifest)
-    trade_manifest = research_assets.research_trade_records(batch_manifest)
-    assert run_manifest["table_path"].endswith("research_backtest_runs.delta")
-    assert stat_manifest["row_count"] == 6_135
-    assert trade_manifest["row_count"] == 443_028
-
-    captured: dict[str, object] = {}
-
-    def _fake_rank_backtest_results(**kwargs: object) -> dict[str, object]:
-        captured.update(kwargs)
-        return {
-            "ranking_rows": [{"ranking_id": "RANK"}],
-            "evaluation_profile_rows": [{"evaluation_profile_id": "SEP"}],
-            "finding_rows": [],
-            "output_paths": {
-                "research_strategy_rankings": ranking_path.as_posix(),
-                "research_strategy_evaluation_profiles": (
-                    results_dir / "research_strategy_evaluation_profiles.delta"
-                ).as_posix(),
-            },
-        }
-
-    monkeypatch.setattr(research_assets, "rank_backtest_results", _fake_rank_backtest_results)
-    ranking_manifest = research_assets.research_strategy_rankings(
-        {
-            "results_output_dir": results_dir.as_posix(),
-            "ranking_policy": {
-                "policy_id": "research_screen_strict_v1",
-                "metric_order": ["sharpe", "profit_factor", "max_drawdown", "total_return"],
-                "require_out_of_sample_pass": True,
-                "min_trade_count": 12,
-                "min_trade_count_per_fold": 4,
-                "min_fold_count": 2,
-                "max_drawdown_cap": 0.25,
-                "min_positive_fold_ratio": 0.67,
-                "stress_slippage_bps": 12.5,
-                "min_parameter_stability": 0.55,
-                "min_slippage_score": 0.6,
-            },
-        },
-        run_manifest,
-        stat_manifest,
-        trade_manifest,
+def test_data_prep_manifests_exclude_strategy_results(tmp_path: Path) -> None:
+    paths = research_assets._research_output_paths(
+        registry_root=tmp_path / "registry",
+        materialized_output_dir=tmp_path / "materialized",
+        results_output_dir=tmp_path / "results",
     )
-
-    assert captured["backtest_output_dir"] == results_dir
-    assert "run_rows" not in captured
-    assert "stat_rows" not in captured
-    assert "trade_rows" not in captured
-    assert ranking_manifest == {
-        "table_name": "research_strategy_rankings",
-        "table_path": ranking_path.as_posix(),
-        "row_count": 1,
-        "has_delta_log": True,
-    }
-    write_delta_table_rows(
-        table_path=results_dir / "research_strategy_evaluation_profiles.delta",
-        columns=results_store_contract()["research_strategy_evaluation_profiles"]["columns"],
-        rows=[
-            {
-                "evaluation_profile_id": "SEP",
-                "profile_version": "strategy-evaluation-profile.v1",
-                "approved_universe_profile": "approved-universe-v1",
-                "campaign_run_id": "CRUN",
-                "ranking_id": "RANK",
-                "backtest_run_id": "RUN",
-                "strategy_instance_id": "SINST",
-                "strategy_template_id": "STPL",
-                "family_id": "SFAM",
-                "family_key": "trend_mtf_pullback_v1",
-                "strategy_version_label": "trend-mtf-pullback-v1",
-                "contract_id": "BR-6.26",
-                "instrument_id": "BR",
-                "timeframe": "15m",
-                "params_hash": "PARAM",
-                "ranking_policy_id": "robust_oos_v1",
-                "policy_pass": True,
-                "qualifies_for_projection": True,
-                "paper_signal_ready": False,
-                "paper_trade_ready": False,
-                "live_candidate_ready": False,
-                "verdict": "research-only",
-                "promotion_state": "not_promoted",
-                "blocker_reasons_json": ["missing_projected_candidate"],
-                "missing_data_json": [],
-                "evidence_snapshot_json": {"candidate_count": 0},
-                "created_at": "2026-04-29T00:00:00Z",
-            }
-        ],
+    assert "research_bar_views" in paths
+    assert all(Path(path).parent == tmp_path / "materialized" for path in paths.values())
+    assert not set(paths).intersection(
+        {"research_backtest_batches", "research_trade_records", "research_strategy_rankings"}
     )
-    evaluation_manifest = research_assets.research_strategy_evaluation_profiles(
-        {"results_output_dir": results_dir.as_posix()},
-        ranking_manifest,
-    )
-    assert evaluation_manifest == {
-        "table_name": "research_strategy_evaluation_profiles",
-        "table_path": (results_dir / "research_strategy_evaluation_profiles.delta").as_posix(),
-        "row_count": 1,
-        "has_delta_log": True,
-    }
 
 
 def test_reused_data_prep_validation_does_not_reload_materialized_research_rows(

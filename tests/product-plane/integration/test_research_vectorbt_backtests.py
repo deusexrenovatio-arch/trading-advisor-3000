@@ -4,13 +4,10 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import duckdb
 import pandas as pd
+import pytest
 
-from trading_advisor_3000.product_plane.contracts import DecisionCandidate
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
-    read_delta_table_rows,
-    write_delta_table_rows,
-)
 from trading_advisor_3000.product_plane.research.backtests import (
     BacktestBatchRequest,
     BacktestEngineConfig,
@@ -21,29 +18,19 @@ from trading_advisor_3000.product_plane.research.backtests import (
     project_runtime_candidates,
     rank_backtest_results,
     run_backtest_batch,
+    store,
 )
 from trading_advisor_3000.product_plane.research.backtests.batch_runner import (
     _chunked_series_for_spec,
 )
-from trading_advisor_3000.product_plane.research.datasets import (
-    ResearchBarView,
-    ResearchDatasetManifest,
-    research_dataset_store_contract,
-)
-from trading_advisor_3000.product_plane.research.datasets.continuous import ContinuousFrontPolicy
-from trading_advisor_3000.product_plane.research.derived_indicators import (
-    DerivedIndicatorFrameRow,
-    research_derived_indicator_store_contract,
-)
-from trading_advisor_3000.product_plane.research.indicators import (
-    IndicatorFrameRow,
-    indicator_store_contract,
-)
+from trading_advisor_3000.product_plane.research.backtests.publication_money import published_money
+from trading_advisor_3000.product_plane.research.datasets import ResearchBarView
 from trading_advisor_3000.product_plane.research.io import ResearchFrameCache, ResearchSeriesFrame
 from trading_advisor_3000.product_plane.research.io.loaders import (
     ResearchSliceRequest,
     load_backtest_frames,
 )
+from trading_advisor_3000.product_plane.research.market import Market
 from trading_advisor_3000.product_plane.research.strategies.catalog import StrategyCatalog
 from trading_advisor_3000.product_plane.research.strategies.registry import (
     StrategyRegistry,
@@ -56,10 +43,18 @@ from trading_advisor_3000.product_plane.research.strategies.spec import (
     StrategySpec,
 )
 
+DATASET = "daily-oi-msk-bf5bc36a"
+PIN = "historical-go-v1-" + "0" * 64
 
-def _ts(index: int) -> str:
-    start = datetime(2026, 3, 16, 9, 0, tzinfo=UTC)
-    return (start + timedelta(minutes=15 * index)).isoformat().replace("+00:00", "Z")
+
+@pytest.fixture
+def market(tmp_path: Path):
+    market = Market(tmp_path)
+    market.identity = {"revision": 20}
+    market.pin = PIN
+    with duckdb.connect() as db, published_money(market):
+        market.db = db
+        yield market
 
 
 def _tf_ts(index: int, timeframe: str) -> str:
@@ -79,10 +74,10 @@ def _bar(
     roll_event_id: str | None = None,
     is_roll_bar: bool = False,
 ) -> ResearchBarView:
-    ts = _ts(index)
+    ts = _tf_ts(index, "15m")
     resolved_native_close = close if native_close is None else native_close
     return ResearchBarView(
-        dataset_version="dataset-v5",
+        dataset_version=DATASET,
         contract_id=contract_id,
         instrument_id="BR",
         timeframe="15m",
@@ -134,7 +129,7 @@ def _bar(
         execution_margin_required_estimate=10_000.0,
         execution_margin_buffer_pct=0.01,
         economics_effective_from_ts="2026-03-16T00:00:00Z",
-        economics_model_version="moex_contract_economics_v8",
+        economics_model_version=PIN,
         previous_contract_id="BR-6.26" if is_roll_bar else None,
         candidate_contract_id=contract_id if is_roll_bar else None,
         adjustment_mode="additive" if series_mode == "continuous_front" else "",
@@ -142,18 +137,22 @@ def _bar(
     )
 
 
+def _indicator_row(*, values: dict[str, object], derived: bool = False) -> dict[str, object]:
+    row = {
+        "indicator_set_version": "indicators-v1",
+        "profile_version": "core_v1",
+        "source_bars_hash": "SRC-BARS",
+        **values,
+    }
+    if derived:
+        row.update(derived_indicator_set_version="derived-v1", source_indicators_hash="SRC-IND")
+    return row
+
+
 def _indicator(
     index: int, close: float, ema10: float, ema20: float, ema50: float
-) -> IndicatorFrameRow:
-    ts = _ts(index)
-    return IndicatorFrameRow(
-        dataset_version="dataset-v5",
-        indicator_set_version="indicators-v1",
-        profile_version="core_v1",
-        contract_id="BR-6.26",
-        instrument_id="BR",
-        timeframe="15m",
-        ts=ts,
+) -> dict[str, object]:
+    return _indicator_row(
         values={
             "ema_10": ema10,
             "ema_20": ema20,
@@ -193,28 +192,15 @@ def _indicator(
             "oi_relative_activity_20": 1.1,
             "volume_oi_ratio": 0.05,
         },
-        source_bars_hash="SRC-BARS",
-        row_count=12,
-        warmup_span=20,
-        null_warmup_span=0,
-        created_at="2026-03-16T12:00:00Z",
     )
 
 
-def _derived(index: int, close: float) -> DerivedIndicatorFrameRow:
+def _derived(index: int, close: float) -> dict[str, object]:
     mtf_up = index <= 4 or index >= 10
     channel_mid = index in {0, 1, 2, 5, 6, 7}
     release_up = index in {3, 10}
     release_down = index in {8}
-    return DerivedIndicatorFrameRow(
-        dataset_version="dataset-v5",
-        indicator_set_version="indicators-v1",
-        derived_indicator_set_version="derived-v1",
-        profile_version="core_v1",
-        contract_id="BR-6.26",
-        instrument_id="BR",
-        timeframe="15m",
-        ts=_ts(index),
+    return _indicator_row(
         values={
             "rolling_high_20": close + 0.8,
             "rolling_low_20": close - 0.8,
@@ -333,23 +319,18 @@ def _derived(index: int, close: float) -> DerivedIndicatorFrameRow:
             if release_up
             else 0.0,
         },
-        source_bars_hash="SRC-BARS",
-        source_indicators_hash="SRC-IND",
-        row_count=12,
-        warmup_span=20,
-        null_warmup_span=0,
-        created_at="2026-03-16T12:00:00Z",
+        derived=True,
     )
 
 
 def _write_materialized_layers(
-    root: Path,
+    market: Market,
     *,
     split_method: str = "full",
     split_windows: list[dict[str, object]] | None = None,
     series_mode: str = "contract",
-) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
+) -> None:
+    contour = "pit_active_front" if series_mode == "continuous_front" else "native_tradable"
     close_values = (100.0, 101.0, 102.0, 103.0, 104.0, 103.0, 101.0, 99.0, 97.0, 98.0, 100.0, 102.0)
     bars = []
     for index, close in enumerate(close_values):
@@ -414,107 +395,74 @@ def _write_materialized_layers(
             )
         )
     ]
-    indicators.extend(
-        replace(
-            _indicator(index, 100.0 + index, 100.5 + index, 101.0 + index, 99.0 + index),
-            timeframe="1h",
-            ts=_tf_ts(index, "1h"),
-            row_count=12,
+    market.db.execute(
+        """CREATE TABLE research_datasets AS
+           SELECT ? AS dataset_version, ? AS contour_id, ? AS series_mode, ? AS split_method,
+                  ? AS split_params_json""",
+        [
+            DATASET,
+            contour,
+            series_mode,
+            split_method,
+            store.encode({"windows": split_windows or []}),
+        ],
+    )
+    prices, base, derived = [], [], []
+    for bar in bars:
+        row = dict(bar.to_dict(), contour_id=contour)
+        ts = pd.Timestamp(bar.ts)
+        row.update(
+            ts=ts,
+            bar_start_ts=ts,
+            bar_end_ts=ts + pd.Timedelta(bar.timeframe),
+            session_date=ts.date(),
+            session_open_ts=ts.normalize() + pd.Timedelta(hours=9),
+            session_close_ts=ts.normalize() + pd.Timedelta(hours=23, minutes=45),
+            economics_effective_from_ts=ts.normalize(),
+            economics_effective_to_ts=ts.normalize() + pd.Timedelta(days=1),
         )
-        for index in range(12)
-    )
-    indicators.extend(
-        replace(
-            _indicator(index, 101.0 + index, 101.5 + index, 102.0 + index, 100.0 + index),
-            timeframe="4h",
-            ts=_tf_ts(index, "4h"),
-            row_count=3,
+        prices.append(row)
+        keys = {
+            k: row[k]
+            for k in (
+                "dataset_version",
+                "contour_id",
+                "series_id",
+                "series_mode",
+                "contract_id",
+                "instrument_id",
+                "timeframe",
+                "ts",
+            )
+        }
+        i = bar.bar_index
+        offset = {"1h": 0, "4h": 1, "1d": 2}.get(bar.timeframe)
+        values = (
+            indicators[i]
+            if offset is None
+            else _indicator(i, bar.close, 100.5 + i + offset, 101 + i + offset, 99 + i + offset)
         )
-        for index in range(3)
-    )
-    indicators.extend(
-        replace(
-            _indicator(index, 102.0 + index, 102.5 + index, 103.0 + index, 101.0 + index),
-            timeframe="1d",
-            ts=_tf_ts(index, "1d"),
-            row_count=2,
-        )
-        for index in range(2)
-    )
-    derived = [
-        _derived(index, bar.close) for index, bar in enumerate(bars) if bar.timeframe == "15m"
-    ]
-    derived.extend(
-        replace(
-            _derived(index, 100.0 + index), timeframe="1h", ts=_tf_ts(index, "1h"), row_count=12
-        )
-        for index in range(12)
-    )
-    derived.extend(
-        replace(_derived(index, 101.0 + index), timeframe="4h", ts=_tf_ts(index, "4h"), row_count=3)
-        for index in range(3)
-    )
-
-    dataset_manifest = ResearchDatasetManifest(
-        dataset_version="dataset-v5",
-        dataset_name="stage5 synthetic",
-        universe_id="moex-futures",
-        timeframes=("15m", "1h", "4h", "1d"),
-        base_timeframe="15m",
-        series_mode=series_mode,
-        source_table="continuous_front_bars"
-        if series_mode == "continuous_front"
-        else "canonical_bars",
-        continuous_front_policy=ContinuousFrontPolicy()
-        if series_mode == "continuous_front"
-        else None,
-        split_method=split_method,
-        warmup_bars=0,
-        bars_hash="SRC-BARS",
-        created_at="2026-03-16T12:00:00Z",
-        code_version="test",
-        split_params={"windows": split_windows or []},
-    )
-    dataset_contract = research_dataset_store_contract()
-    indicator_contract = indicator_store_contract()
-    derived_contract = research_derived_indicator_store_contract()
-    write_delta_table_rows(
-        table_path=root / "research_datasets.delta",
-        rows=[dataset_manifest.to_dict()],
-        columns=dataset_contract["research_datasets"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=root / "research_bar_views.delta",
-        rows=[row.to_dict() for row in bars],
-        columns=dataset_contract["research_bar_views"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=root / "research_indicator_frames.delta",
-        rows=[row.to_dict() for row in indicators],
-        columns=indicator_contract["research_indicator_frames"]["columns"],
-    )
-    write_delta_table_rows(
-        table_path=root / "research_derived_indicator_frames.delta",
-        rows=[row.to_dict() for row in derived],
-        columns=derived_contract["research_derived_indicator_frames"]["columns"],
-    )
-    return root
+        base.append({**keys, **values})
+        if bar.timeframe != "1d":
+            derived.append({**keys, **_derived(i, bar.close)})
+    for name, rows in (
+        ("research_bar_views", prices),
+        ("research_indicator_frames", base),
+        ("research_derived_indicator_frames", derived),
+    ):
+        market.db.from_df(pd.DataFrame(rows)).create(name)
 
 
 def test_continuous_front_loader_and_backtest_keep_one_series_with_native_execution(
-    tmp_path: Path,
+    market: Market,
 ) -> None:
-    materialized_dir = _write_materialized_layers(
-        tmp_path / "materialized-continuous-front", series_mode="continuous_front"
-    )
-    output_dir = tmp_path / "backtests-continuous-front"
+    _write_materialized_layers(market, series_mode="continuous_front")
 
     series_frames, _, _ = load_backtest_frames(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
+        market=market,
         request=ResearchSliceRequest(
-            dataset_version="dataset-v5",
+            dataset_version=DATASET,
+            contour_id="pit_active_front",
             indicator_set_version="indicators-v1",
             derived_indicator_set_version="derived-v1",
             timeframe="15m",
@@ -533,11 +481,9 @@ def test_continuous_front_loader_and_backtest_keep_one_series_with_native_execut
     assert bool(series.frame["is_roll_bar"].iloc[6]) is True
 
     report = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=output_dir,
+        market=market,
         request=_backtest_request(
+            contour_id="pit_active_front",
             strategy_labels=("ma-cross-v1",),
             combinations_per_strategy=1,
             param_batch_size=1,
@@ -608,7 +554,8 @@ def _backtest_request(
     strategy_labels: tuple[str, ...],
     combinations_per_strategy: int,
     registry: StrategyRegistry | None = None,
-    dataset_version: str = "dataset-v5",
+    dataset_version: str = DATASET,
+    contour_id: str = "native_tradable",
     indicator_set_version: str = "indicators-v1",
     derived_indicator_set_version: str = "derived-v1",
     timeframe: str = "15m",
@@ -625,6 +572,7 @@ def _backtest_request(
         campaign_run_id="crun_stage5_test",
         strategy_space_id=strategy_space.strategy_space_id,
         dataset_version=dataset_version,
+        contour_id=contour_id,
         indicator_set_version=indicator_set_version,
         derived_indicator_set_version=derived_indicator_set_version,
         search_specs=strategy_space.search_specs,
@@ -637,14 +585,12 @@ def _backtest_request(
     )
 
 
-def test_vectorbt_batch_runner_materializes_signal_and_order_func_artifacts(tmp_path: Path) -> None:
-    materialized_dir = _write_materialized_layers(tmp_path / "materialized")
-    output_dir = tmp_path / "backtests"
+def test_vectorbt_batch_runner_materializes_signal_and_order_func_artifacts(
+    market: Market, tmp_path: Path
+) -> None:
+    _write_materialized_layers(market)
     report = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=output_dir,
+        market=market,
         request=_backtest_request(
             strategy_labels=("ma-cross-v1", "volatility-squeeze-release-v1"),
             combinations_per_strategy=2,
@@ -661,13 +607,23 @@ def test_vectorbt_batch_runner_materializes_signal_and_order_func_artifacts(tmp_
 
     assert report["cache_hit"] is False
     assert report["backtest_batch"]["combination_count"] == 4
-    run_rows = read_delta_table_rows(Path(str(report["output_paths"]["research_backtest_runs"])))
-    stats_rows = read_delta_table_rows(Path(str(report["output_paths"]["research_strategy_stats"])))
-    trade_rows = read_delta_table_rows(Path(str(report["output_paths"]["research_trade_records"])))
-    order_rows = read_delta_table_rows(Path(str(report["output_paths"]["research_order_records"])))
-    drawdown_rows = read_delta_table_rows(
-        Path(str(report["output_paths"]["research_drawdown_records"]))
-    )
+    with store.transaction(tmp_path) as db:
+        inputs = store.save_batch(db, report)
+        for key in ("run_rows", "stat_rows", "trade_rows"):
+            assert inputs[key] is report[key]
+        assert inputs["batch_rows"][0] is report["backtest_batch"]
+        db.commit()
+    with duckdb.connect(str(tmp_path / "research.duckdb"), read_only=True) as db:
+
+        def values(table, columns):
+            return db.table(table).project(columns).to_arrow_table().to_pylist()
+
+        run_rows = values("research_backtest_runs", "execution_mode, trade_count")
+        stats_rows = values("research_strategy_stats", "total_return")
+        trade_rows = values("research_trade_records", "side")
+        order_rows = values("research_order_records", "side")
+        drawdown_rows = values("research_drawdown_records", "drawdown_pct")
+        assert set(store.BATCH).issubset({name for (name,) in db.execute("SHOW TABLES").fetchall()})
 
     assert run_rows
     assert stats_rows
@@ -680,20 +636,14 @@ def test_vectorbt_batch_runner_materializes_signal_and_order_func_artifacts(tmp_
     assert all(row["side"] in {"long", "short"} for row in trade_rows)
     assert all(row["side"] in {"buy", "sell"} for row in order_rows)
     assert all("drawdown_pct" in row for row in drawdown_rows)
-    for path_text in report["output_paths"].values():
-        assert (Path(path_text) / "_delta_log").exists()
 
 
 def test_vectorbt_batch_runner_runs_new_launch_families_on_mtf_input_resolver(
-    tmp_path: Path,
+    market: Market,
 ) -> None:
-    materialized_dir = _write_materialized_layers(tmp_path / "materialized-launch-families")
-    output_dir = tmp_path / "backtests-launch-families"
+    _write_materialized_layers(market)
     report = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=output_dir,
+        market=market,
         request=_backtest_request(
             strategy_labels=("trend-movement-cross-v1", "channel-breakout-continuation-v1"),
             combinations_per_strategy=2,
@@ -723,8 +673,8 @@ def test_vectorbt_batch_runner_runs_new_launch_families_on_mtf_input_resolver(
     assert len(report["gate_event_rows"]) >= len(report["param_result_rows"])
 
 
-def test_vectorbt_batch_runner_is_reproducible_and_uses_hot_cache(tmp_path: Path) -> None:
-    materialized_dir = _write_materialized_layers(tmp_path / "materialized-cache")
+def test_vectorbt_batch_runner_is_reproducible_and_uses_hot_cache(market: Market) -> None:
+    _write_materialized_layers(market)
     cache = ResearchFrameCache()
     request = _backtest_request(
         strategy_labels=("ma-cross-v1",),
@@ -733,19 +683,13 @@ def test_vectorbt_batch_runner_is_reproducible_and_uses_hot_cache(tmp_path: Path
         series_batch_size=1,
     )
     first = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=tmp_path / "backtests-cache-a",
+        market=market,
         request=request,
         engine_config=BacktestEngineConfig(window_count=2),
         cache=cache,
     )
     second = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=tmp_path / "backtests-cache-b",
+        market=market,
         request=request,
         engine_config=BacktestEngineConfig(window_count=2),
         cache=cache,
@@ -765,10 +709,10 @@ def test_vectorbt_batch_runner_is_reproducible_and_uses_hot_cache(tmp_path: Path
 
 
 def test_vectorbt_batch_runner_respects_dataset_windows_and_short_only_direction(
-    tmp_path: Path,
+    market: Market,
 ) -> None:
-    materialized_dir = _write_materialized_layers(
-        tmp_path / "materialized-wf",
+    _write_materialized_layers(
+        market,
         split_method="walk_forward",
         split_windows=[
             {"window_id": "wf-01", "test_start": 0, "test_stop": 6},
@@ -791,17 +735,13 @@ def test_vectorbt_batch_runner_respects_dataset_windows_and_short_only_direction
     )
 
     report = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=tmp_path / "backtests-wf",
+        market=market,
         request=_backtest_request(
             strategy_labels=("ma-cross-short-only-v1",),
             combinations_per_strategy=1,
             registry=_custom_registry(short_only_spec),
         ),
         engine_config=BacktestEngineConfig(allow_short=True, window_count=99),
-        strategy_registry=_custom_registry(short_only_spec),
     )
 
     assert {row["window_id"] for row in report["run_rows"]} == {"wf-01", "wf-02"}
@@ -809,8 +749,8 @@ def test_vectorbt_batch_runner_respects_dataset_windows_and_short_only_direction
     assert {row["side"] for row in report["trade_rows"]} == {"short"}
 
 
-def test_vectorbt_batch_runner_parameters_and_risk_policy_change_execution(tmp_path: Path) -> None:
-    materialized_dir = _write_materialized_layers(tmp_path / "materialized-param-effects")
+def test_vectorbt_batch_runner_parameters_and_risk_policy_change_execution(market: Market) -> None:
+    _write_materialized_layers(market)
     breakout_spec = StrategySpec(
         version="breakout-param-v1",
         family="breakout",
@@ -827,17 +767,13 @@ def test_vectorbt_batch_runner_parameters_and_risk_policy_change_execution(tmp_p
     )
 
     report = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=tmp_path / "backtests-param-effects",
+        market=market,
         request=_backtest_request(
             strategy_labels=("breakout-param-v1",),
             combinations_per_strategy=2,
             registry=_custom_registry(breakout_spec),
         ),
         engine_config=BacktestEngineConfig(allow_short=True),
-        strategy_registry=_custom_registry(breakout_spec),
     )
 
     breakout_runs = [
@@ -854,9 +790,9 @@ def test_vectorbt_batch_runner_parameters_and_risk_policy_change_execution(tmp_p
 
 
 def test_vectorbt_batch_runner_handles_100_combinations_with_batching_and_cache(
-    tmp_path: Path,
+    market: Market,
 ) -> None:
-    materialized_dir = _write_materialized_layers(tmp_path / "materialized-benchmark")
+    _write_materialized_layers(market)
     cache = ResearchFrameCache()
     benchmark_spec = StrategySpec(
         version="breakout-benchmark-v1",
@@ -881,23 +817,15 @@ def test_vectorbt_batch_runner_handles_100_combinations_with_batching_and_cache(
     )
 
     first = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=tmp_path / "backtests-benchmark-a",
+        market=market,
         request=request,
         engine_config=BacktestEngineConfig(),
-        strategy_registry=_custom_registry(benchmark_spec),
         cache=cache,
     )
     second = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=tmp_path / "backtests-benchmark-b",
+        market=market,
         request=request,
         engine_config=BacktestEngineConfig(),
-        strategy_registry=_custom_registry(benchmark_spec),
         cache=cache,
     )
 
@@ -909,14 +837,12 @@ def test_vectorbt_batch_runner_handles_100_combinations_with_batching_and_cache(
     assert len(second["run_rows"]) == 100
 
 
-def test_stage6_ranking_and_projection_build_runtime_compatible_candidates(tmp_path: Path) -> None:
-    materialized_dir = _write_materialized_layers(tmp_path / "materialized-stage6")
-    output_dir = tmp_path / "backtests-stage6"
+def test_historical_ranking_cannot_produce_runtime_candidates(
+    market: Market, tmp_path: Path
+) -> None:
+    _write_materialized_layers(market)
     backtest_report = run_backtest_batch(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=output_dir,
+        market=market,
         request=_backtest_request(
             strategy_labels=("ma-cross-v1", "breakout-v1"),
             combinations_per_strategy=3,
@@ -936,44 +862,33 @@ def test_stage6_ranking_and_projection_build_runtime_compatible_candidates(tmp_p
         min_slippage_score=0.0,
     )
 
-    ranking_report = rank_backtest_results(
-        backtest_output_dir=output_dir,
-        policy=policy,
-    )
-    assert ranking_report["ranking_rows"]
-    assert any(row["selected_rank"] >= 1 for row in ranking_report["ranking_rows"])
-    assert any(row["policy_pass"] == 1 for row in ranking_report["ranking_rows"])
-
-    projection_report = project_runtime_candidates(
-        dataset_output_dir=materialized_dir,
-        indicator_output_dir=materialized_dir,
-        derived_indicator_output_dir=materialized_dir,
-        output_dir=output_dir,
-        request=CandidateProjectionRequest(
-            ranking_policy_id="stage6-selection-v1",
-            selection_policy="top_by_family_per_series",
-            max_candidates_per_partition=2,
-            min_robust_score=0.0,
-            decision_lag_bars_max=12,
-        ),
-        ranking_rows=ranking_report["ranking_rows"],
-    )
-
-    assert projection_report["candidate_rows"]
-    ranking_rows = read_delta_table_rows(
-        Path(str(ranking_report["output_paths"]["research_strategy_rankings"]))
-    )
-    candidate_rows = read_delta_table_rows(
-        Path(str(projection_report["output_paths"]["research_signal_candidates"]))
-    )
+    with store.transaction(tmp_path) as db:
+        inputs = store.save_batch(db, backtest_report)
+        ranking_report = rank_backtest_results(**inputs, policy=policy)
+        ranking_rows = ranking_report["ranking_rows"]
+        store.write(db, "research_strategy_rankings", ranking_rows)
+        store.write(
+            db, "research_strategy_evaluation_profiles", ranking_report["evaluation_profile_rows"]
+        )
+        store.check_results(db)
+        db.commit()
     assert ranking_rows
-    assert candidate_rows
+    assert any(row["selected_rank"] >= 1 for row in ranking_rows)
+    assert any(row["policy_pass"] == 1 for row in ranking_rows)
+    assert all(not row["qualifies_for_projection"] for row in ranking_rows)
     assert any(row["score_total"] >= 0.0 for row in ranking_rows)
-    assert all("indicator_context_json" in row for row in candidate_rows)
-    assert all(float(row["score"]) >= 0.0 for row in candidate_rows)
-    for payload in projection_report["candidate_contracts"]:
-        contract = DecisionCandidate.from_dict(payload)
-        assert contract.to_dict() == payload
+    with pytest.raises(ValueError, match="historical margin"):
+        project_runtime_candidates(
+            market=market,
+            request=CandidateProjectionRequest(
+                ranking_policy_id=policy.policy_id,
+                selection_policy="top_by_family_per_series",
+                max_candidates_per_partition=2,
+                min_robust_score=0.0,
+                decision_lag_bars_max=12,
+            ),
+            ranking_rows=ranking_rows,
+        )
     assert backtest_report["trade_rows"]
     assert backtest_report["order_rows"]
     assert backtest_report["drawdown_rows"]

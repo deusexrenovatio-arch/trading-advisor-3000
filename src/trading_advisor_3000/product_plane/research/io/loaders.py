@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
+import json
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
 import pandas as pd
-
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_frame
 
 from .cache import ResearchCacheKey, ResearchFrameCache
 
@@ -14,7 +12,6 @@ if TYPE_CHECKING:
     from ..market import Market
 
 KEY_COLUMNS = ("contour_id", "contract_id", "instrument_id", "timeframe", "ts")
-MANIFEST_METADATA_COLUMNS = ("dataset_version", "contour_id", "series_mode")
 BAR_METADATA_COLUMNS = (
     "dataset_version",
     "contour_id",
@@ -149,64 +146,6 @@ def _read_frame(
     return market.db.sql(query, params=params).to_arrow_table().to_pandas()
 
 
-def _dedupe(values: tuple[str, ...] | list[str]) -> list[str]:
-    result: list[str] = []
-    for value in values:
-        text = str(value).strip()
-        if text and text not in result:
-            result.append(text)
-    return result
-
-
-def _delta_filters(
-    request: ResearchSliceRequest,
-    *,
-    include_indicator_version: bool = False,
-    include_derived_version: bool = False,
-) -> list[tuple[str, str, object]]:
-    filters: list[tuple[str, str, object]] = [("dataset_version", "=", request.dataset_version)]
-    filters.append(("contour_id", "=", request.contour_id))
-    if request.analysis_only and not include_indicator_version and not include_derived_version:
-        filters.append(("slice_role", "=", "analysis"))
-    if request.timeframe:
-        filters.append(("timeframe", "=", request.timeframe))
-    if request.contract_ids:
-        values = sorted(set(request.contract_ids))
-        filters.append(
-            ("contract_id", "=", values[0]) if len(values) == 1 else ("contract_id", "in", values)
-        )
-    if request.instrument_ids:
-        values = sorted(set(request.instrument_ids))
-        filters.append(
-            ("instrument_id", "=", values[0])
-            if len(values) == 1
-            else ("instrument_id", "in", values)
-        )
-    if request.series_ids:
-        values = sorted(set(request.series_ids))
-        filters.append(
-            ("series_id", "=", values[0]) if len(values) == 1 else ("series_id", "in", values)
-        )
-    if include_indicator_version:
-        filters.append(("indicator_set_version", "=", request.indicator_set_version))
-    if include_derived_version:
-        filters.append(
-            ("derived_indicator_set_version", "=", request.derived_indicator_set_version)
-        )
-    return filters
-
-
-def _projected_columns(
-    *,
-    metadata_columns: tuple[str, ...],
-    payload_columns: tuple[str, ...],
-    filter_columns: tuple[str, ...] = (),
-) -> list[str] | None:
-    if not payload_columns:
-        return None
-    return _dedupe([*metadata_columns, *KEY_COLUMNS, *filter_columns, *payload_columns])
-
-
 def _indicator_payload_columns(frame: pd.DataFrame) -> list[str]:
     reserved = {
         "dataset_version",
@@ -273,23 +212,6 @@ def _derived_payload_columns(frame: pd.DataFrame, *, existing: set[str]) -> list
         and not column.startswith("mtf_")
         and column not in existing
     ]
-
-
-def _dataset_series_mode(dataset_manifest: dict[str, object]) -> str:
-    return str(dataset_manifest.get("series_mode") or "contract")
-
-
-def _series_group_columns(bar_frame: pd.DataFrame, *, series_mode: str) -> list[str]:
-    if series_mode == "continuous_front":
-        if "series_id" not in bar_frame.columns:
-            bar_frame["series_id"] = (
-                bar_frame["instrument_id"].astype(str)
-                + "|"
-                + bar_frame["timeframe"].astype(str)
-                + "|continuous_front"
-            )
-        return ["series_id", "instrument_id", "timeframe"]
-    return ["contract_id", "instrument_id", "timeframe"]
 
 
 def _local_rows_for_series(
@@ -401,29 +323,17 @@ def _build_execution_frame(signal_frame: pd.DataFrame, *, series_mode: str) -> p
 
 def load_backtest_frames(
     *,
-    dataset_output_dir: Path,
-    indicator_output_dir: Path,
-    derived_indicator_output_dir: Path,
+    market: Market,
     request: ResearchSliceRequest,
     cache: ResearchFrameCache | None = None,
 ) -> tuple[tuple[ResearchSeriesFrame, ...], str, bool]:
-    filter_tokens = (
-        *sorted(request.contract_ids),
-        *sorted(request.instrument_ids),
-        *sorted(request.series_ids),
-        request.dataset_version,
-        request.contour_id,
-        request.indicator_set_version,
-        request.derived_indicator_set_version,
-        "analysis" if request.analysis_only else "all",
-        str(request.warmup_bars),
-        "price:" + ",".join(sorted(request.price_columns)),
-        "indicator:" + ",".join(sorted(request.indicator_columns)),
-        "derived:" + ",".join(sorted(request.derived_columns)),
-    )
     cache_key = ResearchCacheKey(
-        scope="stage5-backtest-explicit-economics-v2",
-        version_keys=filter_tokens,
+        scope="research-duckdb-v1",
+        version_keys=(
+            json.dumps(market.identity, sort_keys=True),
+            market.pin,
+            json.dumps(asdict(request), sort_keys=True),
+        ),
         timeframe=request.timeframe or "all",
     )
     cache_id = cache_key.cache_id()
@@ -432,58 +342,45 @@ def load_backtest_frames(
         if cached is not None:
             return cached, cache_id, True
 
-    manifest_frame = read_delta_table_frame(
-        dataset_output_dir / "research_datasets.delta",
-        columns=list(MANIFEST_METADATA_COLUMNS),
-        filters=[
-            ("dataset_version", "=", request.dataset_version),
-            ("contour_id", "=", request.contour_id),
-        ],
+    modes = market.db.execute(
+        "SELECT DISTINCT series_mode FROM research_datasets "
+        "WHERE dataset_version = ? AND contour_id = ?",
+        [request.dataset_version, request.contour_id],
+    ).fetchall()
+    if len(modes) != 1 or modes[0][0] not in {"contract", "continuous_front"}:
+        raise ValueError(f"missing or ambiguous series mode for {request.contour_id}")
+    series_mode = modes[0][0]
+    bar_frame = _read_frame(
+        market,
+        "research_bar_views",
+        request,
+        metadata=BAR_METADATA_COLUMNS,
+        payload=request.price_columns,
     )
-    series_mode = (
-        _dataset_series_mode(dict(manifest_frame.iloc[0]))
-        if not manifest_frame.empty
-        else "contract"
-    )
-    bar_frame = read_delta_table_frame(
-        dataset_output_dir / "research_bar_views.delta",
-        columns=_projected_columns(
-            metadata_columns=BAR_METADATA_COLUMNS,
-            payload_columns=request.price_columns,
-        ),
-        filters=_delta_filters(request),
-    )
+    if bar_frame.empty:
+        return tuple(), cache_id, False
     indicator_frame = (
-        read_delta_table_frame(
-            indicator_output_dir / "research_indicator_frames.delta",
-            columns=_projected_columns(
-                metadata_columns=INDICATOR_METADATA_COLUMNS,
-                payload_columns=request.indicator_columns,
-            ),
-            filters=_delta_filters(request, include_indicator_version=True),
+        _read_frame(
+            market,
+            "research_indicator_frames",
+            request,
+            metadata=INDICATOR_METADATA_COLUMNS,
+            payload=request.indicator_columns,
         )
         if request.indicator_columns
         else pd.DataFrame()
     )
     derived_frame = (
-        read_delta_table_frame(
-            derived_indicator_output_dir / "research_derived_indicator_frames.delta",
-            columns=_projected_columns(
-                metadata_columns=DERIVED_METADATA_COLUMNS,
-                payload_columns=request.derived_columns,
-            ),
-            filters=_delta_filters(
-                request,
-                include_indicator_version=True,
-                include_derived_version=True,
-            ),
+        _read_frame(
+            market,
+            "research_derived_indicator_frames",
+            request,
+            metadata=DERIVED_METADATA_COLUMNS,
+            payload=request.derived_columns,
         )
         if request.derived_columns
         else pd.DataFrame()
     )
-    if bar_frame.empty:
-        return tuple(), cache_id, False
-
     _assert_unique_frame_key(
         bar_frame,
         table_name="research_bar_views",
@@ -509,7 +406,8 @@ def load_backtest_frames(
         )
 
     slices: list[ResearchSeriesFrame] = []
-    group_columns = _series_group_columns(bar_frame, series_mode=series_mode)
+    identity = "series_id" if series_mode == "continuous_front" else "contract_id"
+    group_columns = [identity, "instrument_id", "timeframe"]
     for group_key, base_frame in bar_frame.groupby(group_columns, sort=True):
         if series_mode == "continuous_front":
             series_id, instrument_id, timeframe = group_key
@@ -555,9 +453,15 @@ def load_backtest_frames(
                 )
         merged.index = pd.to_datetime(merged["ts"], utc=True)
         execution_frame = _build_execution_frame(merged, series_mode=series_mode)
-        # A future interval endpoint is evidence for validating the next
-        # settlement. It must never become a feature of an earlier signal.
-        execution_only = ["economics_effective_to_ts", "execution_roll_exit"]
+        for name in (
+            "execution_close",
+            "native_close",
+            "execution_min_step",
+            "execution_step_price_rub",
+        ):
+            execution_frame[name] = pd.to_numeric(execution_frame[name], errors="raise")
+        # Historical margin and settlement evidence must never enter a signal.
+        execution_only = [name for name in merged if name.startswith(("economics_", "execution_"))]
         if request.price_columns and "volume" not in request.price_columns:
             execution_only.append("volume")
         merged = merged.drop(columns=execution_only, errors="ignore")

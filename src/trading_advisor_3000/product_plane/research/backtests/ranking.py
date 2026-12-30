@@ -5,29 +5,19 @@ import json
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from statistics import mean
 from typing import Mapping
 
 import pandas as pd
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
-    has_delta_log,
-    read_delta_table_rows,
-)
 from trading_advisor_3000.product_plane.research.strategies import (
     StrategyRegistry,
     build_strategy_registry,
 )
 
 from .evaluation import build_strategy_evaluation_profiles
-from .money import current_money_model_version, is_historical_margin_run
-from .results import (
-    backtest_store_contract,
-    require_current_money,
-    results_store_contract,
-    write_stage6_artifacts,
-)
+from .money import _published, current_money_model_version, is_historical_margin_run
+from .results import require_current_money
 
 DEFAULT_RANKING_POLICY_ID = "research_screen_strict_v1"
 DEFAULT_RANKING_METRIC_ORDER = ("sharpe", "profit_factor", "max_drawdown", "total_return")
@@ -69,14 +59,6 @@ _RUN_KEY_FIELDS = (
     "timeframe",
     "window_id",
 )
-
-
-def _read_backtest_result_rows(output_dir: Path, table_name: str) -> list[dict[str, object]]:
-    table_path = output_dir / f"{table_name}.delta"
-    if not has_delta_log(table_path):
-        return []
-    columns = list(backtest_store_contract()[table_name]["columns"])
-    return read_delta_table_rows(table_path, columns=columns)
 
 
 def _run_identity(row: Mapping[str, object]) -> tuple[str, ...]:
@@ -526,8 +508,6 @@ def _confirmation_summary(
 
 def rank_backtest_results(
     *,
-    backtest_output_dir: Path | None = None,
-    output_dir: Path | None = None,
     batch_rows: list[dict[str, object]] | None = None,
     run_rows: list[dict[str, object]] | None = None,
     stat_rows: list[dict[str, object]] | None = None,
@@ -537,31 +517,16 @@ def rank_backtest_results(
 ) -> dict[str, object]:
     resolved_policy = policy or default_ranking_policy()
     registry = strategy_registry or build_strategy_registry()
-    if backtest_output_dir is not None and any(
-        rows is None for rows in (batch_rows, run_rows, stat_rows, trade_rows)
-    ):
-        batch_rows = (
-            batch_rows
-            if batch_rows is not None
-            else _read_backtest_result_rows(backtest_output_dir, "research_backtest_batches")
-        )
-        run_rows = (
-            run_rows
-            if run_rows is not None
-            else _read_backtest_result_rows(backtest_output_dir, "research_backtest_runs")
-        )
-        stat_rows = (
-            stat_rows
-            if stat_rows is not None
-            else _read_backtest_result_rows(backtest_output_dir, "research_strategy_stats")
-        )
-        trade_rows = (
-            trade_rows
-            if trade_rows is not None
-            else _read_backtest_result_rows(backtest_output_dir, "research_trade_records")
-        )
-
-    batch_rows = batch_rows or []
+    if _published.get() is not None:
+        if not batch_rows or len(batch_rows) != 1:
+            raise ValueError("published ranking requires a single historical batch")
+        require_current_money(batch_rows)
+        batch = batch_rows[0]
+        if (
+            batch.get("projection_allowed") is not False
+            or batch.get("uses_future_margin") is not True
+        ):
+            raise ValueError("unverified historical campaign batch")
     run_rows = run_rows or []
     stat_rows = stat_rows or []
     trade_rows = trade_rows or []
@@ -805,24 +770,20 @@ def rank_backtest_results(
     finding_rows = _policy_finding_rows(grouped_rows)
     evaluation_profile_rows = build_strategy_evaluation_profiles(ranking_rows=grouped_rows)
 
-    resolved_output_dir = output_dir or backtest_output_dir
-    output_paths: dict[str, str] = {}
-    if resolved_output_dir is not None:
-        output_paths = write_stage6_artifacts(
-            output_dir=resolved_output_dir,
-            ranking_rows=grouped_rows,
-            evaluation_profile_rows=evaluation_profile_rows,
-            finding_rows=finding_rows,
-        )
-
     return {
         "ranking_policy": resolved_policy,
         "ranking_rows": grouped_rows,
         "finding_rows": finding_rows,
         "evaluation_profile_rows": evaluation_profile_rows,
-        "delta_manifest": results_store_contract(),
-        "output_paths": output_paths,
     }
+
+
+def _ranking_contract(row: dict[str, object]) -> str:
+    contract = str(row["contract_id"])
+    if is_historical_margin_run() and contract == "continuous-front":
+        # The synthetic contract label is shared by every underlying future.
+        return f"{contract}:{row['instrument_id']}"
+    return contract
 
 
 def _apply_parameter_stability(rows: list[dict[str, object]]) -> None:
@@ -831,7 +792,7 @@ def _apply_parameter_stability(rows: list[dict[str, object]]) -> None:
         key = (
             str(row["campaign_run_id"]),
             str(row["family_key"]),
-            str(row["contract_id"]),
+            _ranking_contract(row),
             str(row["timeframe"]),
         )
         groups.setdefault(key, []).append(row)
@@ -957,7 +918,7 @@ def _assign_partition_ranks(rows: list[dict[str, object]]) -> None:
     for row in rows:
         key = (
             str(row["dataset_version"]),
-            str(row["contract_id"]),
+            _ranking_contract(row),
             str(row["timeframe"]),
             str(row["family_key"]),
         )
@@ -986,7 +947,7 @@ def _assign_partition_ranks(rows: list[dict[str, object]]) -> None:
     for row in rows:
         key = (
             str(row["dataset_version"]),
-            str(row["contract_id"]),
+            _ranking_contract(row),
             str(row["timeframe"]),
         )
         partitions.setdefault(key, []).append(row)
@@ -1011,7 +972,7 @@ def _assign_partition_ranks(rows: list[dict[str, object]]) -> None:
                         current_money_model_version(),
                         str(row["campaign_run_id"]),
                         str(row["strategy_instance_id"]),
-                        str(row["contract_id"]),
+                        _ranking_contract(row),
                         str(row["timeframe"]),
                     )
                 )

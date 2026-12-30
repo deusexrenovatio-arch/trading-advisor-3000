@@ -26,13 +26,12 @@ from trading_advisor_3000.dagster_defs import (
     MOEX_RESEARCH_BAR_REBUILD_JOB_NAME,
     MOEX_RESEARCH_INDICATOR_SIDECAR_ASSETS,
     MOEX_RESEARCH_INDICATOR_SIDECAR_JOB_NAME,
+    RESEARCH_BACKTEST_JOB_NAME,
     RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME,
     RESEARCH_DATA_PREP_AFTER_MOEX_CF_CATCH_UP_SENSOR_NAME,
     RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME,
     RESEARCH_DATA_PREP_ASSETS,
     RESEARCH_DATA_PREP_JOB_NAME,
-    STRATEGY_REGISTRY_REFRESH_ASSETS,
-    STRATEGY_REGISTRY_REFRESH_JOB_NAME,
     build_research_data_prep_run_config,
     build_research_definitions,
     materialize_research_data_prep_assets,
@@ -1087,7 +1086,7 @@ def test_research_definitions_expose_isolated_data_layer_jobs_without_moex_succe
     indicator_job = repository.get_job(MOEX_INDICATOR_REBUILD_JOB_NAME)
     derived_job = repository.get_job(MOEX_DERIVED_INDICATOR_REBUILD_JOB_NAME)
     sidecar_job = repository.get_job(MOEX_RESEARCH_INDICATOR_SIDECAR_JOB_NAME)
-    strategy_job = repository.get_job(STRATEGY_REGISTRY_REFRESH_JOB_NAME)
+    strategy_job = repository.get_job(RESEARCH_BACKTEST_JOB_NAME)
 
     job_names = {job.name for job in repository.get_all_jobs()}
     assert RESEARCH_DATA_PREP_JOB_NAME not in job_names
@@ -1099,13 +1098,19 @@ def test_research_definitions_expose_isolated_data_layer_jobs_without_moex_succe
     assert set(sidecar_job.graph.node_dict) == set(MOEX_RESEARCH_INDICATOR_SIDECAR_ASSETS)
     assert set(strategy_job.graph.node_dict) == {
         "research_campaign_context",
-        "research_datasets",
-        *STRATEGY_REGISTRY_REFRESH_ASSETS,
+        "research_strategy_registry",
+        "research_backtest_batches",
+        "research_strategy_rankings",
+        "research_strategy_evaluation_profiles",
+        "research_campaign_backtest_summary",
     }
+    assert "strategy_registry_refresh_job" not in job_names
+    assert "research_projection_job" not in job_names
     isolated_sensor_names = {sensor.name for sensor in repository.sensor_defs}
     assert RESEARCH_DATA_PREP_AFTER_MOEX_SENSOR_NAME not in isolated_sensor_names
     assert RESEARCH_DATA_PREP_AFTER_MOEX_CF_CATCH_UP_SENSOR_NAME not in isolated_sensor_names
     assert MOEX_HISTORICAL_DATA_REBUILD_RESEARCH_PREP_SENSOR_NAME not in isolated_sensor_names
+    assert not any("strategy" in name or "projection" in name for name in isolated_sensor_names)
     assert RESEARCH_CAMPAIGN_FAILURE_SUMMARY_SENSOR_NAME in isolated_sensor_names
 
     run_config = build_research_data_prep_run_config(
@@ -1782,6 +1787,32 @@ def test_weekly_bar_usage_counts_daily_sessions_by_contract(tmp_path: Path) -> N
     assert rows[0]["contract_id"] == "BR-7.26"
     assert rows[0]["session_class"] == "partial_or_gap"
     assert rows[0]["bar_usage_profile"] == "incomplete"
+
+
+def test_native_backtest_rejects_missing_market_without_legacy_preparation(tmp_path: Path) -> None:
+    repository = build_research_definitions().get_repository_def()
+    job = repository.get_job(RESEARCH_BACKTEST_JOB_NAME)
+    source = tmp_path / "empty-production"
+    source.mkdir()
+    output = tmp_path / "isolated"
+    config_path = ROOT / "product-plane/campaigns/duckdb_br_15m.backtest.yaml"
+    assert config_path.is_file()
+    request = research_assets.build_research_campaign_run_config(
+        dagster_job_name=job.name,
+        production=source,
+        output=output,
+        campaign_config_path=config_path,
+    )
+    result = job.execute_in_process(run_config=request, raise_on_error=False)
+    assert not result.success
+    failure = result.failure_data_for_node("research_campaign_context")
+    assert "storage-selection.json" in failure.error.to_string()
+    assert not list(source.iterdir())
+    assert json.loads((output / "dagster.json").read_text())["assets"] == []
+    assert not (output / "research.duckdb").exists()
+    assert not list(tmp_path.rglob("_delta_log"))
+    starts = [event.step_key for event in result.all_events if event.is_step_start]
+    assert starts == ["research_campaign_context"]
 
 
 @requires_spark_delta_runtime
