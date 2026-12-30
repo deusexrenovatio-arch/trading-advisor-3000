@@ -89,25 +89,6 @@ def _full_research_config(
     return configure_admission(config, operation="rebuild") if admitted else config
 
 
-def _search_spec_payload() -> dict[str, object]:
-    return {
-        "search_spec_version": "search-spec-v1",
-        "family_key": "ma_cross",
-        "template_key": "tmpl-ma",
-        "strategy_version_label": "test",
-        "intent": "test strategy",
-        "allowed_clock_profiles": ["regular"],
-        "allowed_market_states": ["any"],
-        "required_price_inputs": ["close"],
-        "required_materialized_indicators": [],
-        "required_materialized_derived": [],
-        "signal_surface_key": "ma_cross",
-        "signal_surface_mode": "entries_exits",
-        "parameter_mode": "product",
-        "parameter_space": {"fast": [3], "slow": [9]},
-    }
-
-
 def _campaign_payload(tmp_path: Path, *, target_stage: str = "backtest") -> dict[str, object]:
     return {
         "campaign_name": f"dagster-{target_stage}",
@@ -375,29 +356,7 @@ def test_research_dagster_asset_specs_declared() -> None:
         "continuous_front_derived_indicator_frames",
         "continuous_front_indicator_qc_observations",
         "continuous_front_indicator_run_manifest",
-        "research_strategy_families",
-        "research_strategy_templates",
-        "research_strategy_template_modules",
-        "research_strategy_search_specs",
-        "research_vbt_search_runs",
-        "research_optimizer_studies",
-        "research_optimizer_trials",
-        "research_vbt_param_results",
-        "research_vbt_param_gate_events",
-        "research_vbt_ephemeral_indicator_cache",
-        "research_strategy_promotion_events",
-        "research_backtest_batches",
-        "research_backtest_runs",
-        "research_strategy_stats",
-        "research_trade_records",
-        "research_order_records",
-        "research_drawdown_records",
-        "research_strategy_rankings",
-        "research_strategy_evaluation_profiles",
-        "research_signal_candidates",
         "research_campaign_data_prep_summary",
-        "research_campaign_backtest_summary",
-        "research_campaign_projection_summary",
     } == keys
     assert set(specs["research_datasets"].inputs) == {
         "continuous_front_qc_report_delta",
@@ -424,47 +383,6 @@ def test_research_dagster_asset_specs_declared() -> None:
         "research_bar_views_delta",
         "research_indicator_frames_delta",
     }
-    assert set(specs["research_strategy_families"].inputs) == {"research_datasets_delta"}
-    assert set(specs["research_strategy_templates"].inputs) == {"research_strategy_families_delta"}
-    assert set(specs["research_strategy_template_modules"].inputs) == {
-        "research_strategy_templates_delta"
-    }
-    assert set(specs["research_backtest_batches"].inputs) == {
-        "research_datasets_delta",
-        "research_indicator_frames_delta",
-        "research_derived_indicator_frames_delta",
-        "research_strategy_template_modules_delta",
-    }
-    assert set(specs["research_strategy_search_specs"].inputs) == {
-        "research_backtest_batches_delta"
-    }
-    assert set(specs["research_vbt_search_runs"].inputs) == {"research_backtest_batches_delta"}
-    assert set(specs["research_optimizer_studies"].inputs) == {"research_backtest_batches_delta"}
-    assert set(specs["research_optimizer_trials"].inputs) == {"research_backtest_batches_delta"}
-    assert set(specs["research_vbt_param_results"].inputs) == {"research_backtest_batches_delta"}
-    assert set(specs["research_vbt_param_gate_events"].inputs) == {
-        "research_backtest_batches_delta"
-    }
-    assert set(specs["research_vbt_ephemeral_indicator_cache"].inputs) == {
-        "research_backtest_batches_delta"
-    }
-    assert set(specs["research_strategy_promotion_events"].inputs) == {
-        "research_backtest_batches_delta"
-    }
-    assert set(specs["research_strategy_rankings"].inputs) == {
-        "research_backtest_runs_delta",
-        "research_strategy_stats_delta",
-        "research_trade_records_delta",
-    }
-    assert set(specs["research_strategy_evaluation_profiles"].inputs) == {
-        "research_datasets_delta",
-        "research_strategy_rankings_delta",
-    }
-    assert set(specs["research_signal_candidates"].inputs) == {
-        "research_datasets_delta",
-        "research_derived_indicator_frames_delta",
-        "research_strategy_rankings_delta",
-    }
 
 
 def test_research_config_schema_keeps_volume_profile_keys_optional() -> None:
@@ -474,8 +392,7 @@ def test_research_config_schema_keeps_volume_profile_keys_optional() -> None:
     assert schema["volume_profile_raw_1m_table_path"].default_value == ""
     assert schema["volume_profile_tick_size_by_instrument"].is_required is False
     assert schema["volume_profile_tick_size_by_instrument"].default_value == {}
-    assert schema["start_strategy_cascade"].is_required is False
-    assert schema["start_strategy_cascade"].default_value is False
+    assert "start_strategy_cascade" not in schema
 
 
 def test_research_run_config_propagates_money_policy_to_engine(tmp_path: Path) -> None:
@@ -1355,49 +1272,17 @@ def test_materialize_research_assets_reports_rows_with_requested_timeframe_scope
     assert report["rows_by_table"]["research_derived_indicator_frames"] == 1
 
 
-def test_reused_backtest_materialization_targets_only_backtest_op(tmp_path, monkeypatch) -> None:
-    captured: dict[str, object] = {}
-
-    def _fake_prepare_strategy_space(**_: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            strategy_space_id="space-v1",
-            family_search_specs=[
-                SimpleNamespace(
-                    to_dict=_search_spec_payload,
-                    search_spec=SimpleNamespace(parameter_space={"fast": [3], "slow": [9]}),
-                )
-            ],
+@pytest.mark.parametrize("requested", ["research_strategy_rankings", "research_backtest_batches"])
+def test_backtest_cannot_be_requested_through_materialization(tmp_path, requested) -> None:
+    with pytest.raises(ValueError, match="unknown research asset selection"):
+        research_assets.materialize_research_data_prep_assets(
+            canonical_output_dir=tmp_path / "canonical",
+            research_output_dir=tmp_path / "research",
+            dataset_version="blocked",
+            timeframes=("15m",),
+            selection=[requested],
+            reuse_existing_materialization=True,
         )
-
-    class _Result:
-        success = True
-
-    def _fake_materialize(**kwargs: object) -> _Result:
-        captured.update(kwargs)
-        return _Result()
-
-    monkeypatch.setattr(research_assets, "prepare_strategy_space", _fake_prepare_strategy_space)
-    monkeypatch.setattr(research_assets, "materialize", _fake_materialize)
-    monkeypatch.setattr(research_assets, "has_delta_log", lambda _path: True)
-    monkeypatch.setattr(research_assets, "count_delta_table_rows", lambda _path: 1)
-    monkeypatch.setattr(research_assets, "_count_materialized_table_rows", lambda **_: 1)
-
-    report = research_assets.materialize_research_backtest_assets(
-        canonical_output_dir=tmp_path / "canonical",
-        materialized_output_dir=tmp_path / "materialized",
-        results_output_dir=tmp_path / "results",
-        dataset_version="dataset-v1",
-        timeframes=("15m",),
-        indicator_set_version="indicators-v1",
-        derived_indicator_set_version="derived-v1",
-        reuse_existing_materialization=True,
-    )
-
-    assert report["success"] is True
-    assert set(captured["run_config"]["ops"]) == {"research_backtest_batches"}
-    assert "research_indicator_frames" not in captured["selection"]
-    assert "research_derived_indicator_frames" not in captured["selection"]
-    assert "research_datasets" not in captured["selection"]
 
 
 def test_research_dataset_materialization_replaces_delta_version_without_existing_row_reload(
