@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import has_delta_log, read_delta_table_rows, write_delta_table_rows
+from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
+    has_delta_log,
+    read_delta_table_rows,
+    write_delta_table_rows,
+)
 
 from .manifests import (
     StrategyFamilyManifest,
@@ -134,7 +137,10 @@ def phase_stg01_strategy_store_contract() -> dict[str, dict[str, object]]:
         "research_strategy_instance_modules": {
             "format": "delta",
             "partition_by": ["family_key", "module_role"],
-            "constraints": ["unique(strategy_instance_id, module_alias, module_role, module_key, module_version)"],
+            "constraints": [
+                "unique(strategy_instance_id, module_alias, module_role, "
+                "module_key, module_version)"
+            ],
             "columns": {
                 "strategy_instance_id": "string",
                 "family_key": "string",
@@ -155,6 +161,91 @@ def _utc_now_iso() -> str:
     return datetime.now(tz=UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def build_strategy_template_rows(
+    *,
+    family_manifest: StrategyFamilyManifest,
+    template_manifest: StrategyTemplateManifest,
+    created_at: str | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    if template_manifest.family_key != family_manifest.family_key:
+        raise ValueError("template_manifest.family_key must match family_manifest.family_key")
+    created_at = created_at or _utc_now_iso()
+    family_id = build_strategy_family_id(
+        family_key=family_manifest.family_key,
+        family_version=family_manifest.family_version,
+        hypothesis_family=family_manifest.hypothesis_family,
+    )
+    family_row = {
+        "family_id": family_id,
+        **family_manifest.to_manifest_dict(),
+        "created_at": created_at,
+    }
+    identity = build_strategy_template_identity(template_manifest)
+    search_space = template_manifest.search_space
+    template_row = {
+        "strategy_template_id": identity.strategy_template_id,
+        "family_id": family_id,
+        "family_key": template_manifest.family_key,
+        "template_key": template_manifest.template_key,
+        "template_version": template_manifest.template_version,
+        "title": template_manifest.title,
+        "description": template_manifest.description,
+        "market": template_manifest.market,
+        "venue": template_manifest.venue,
+        "instrument_type": template_manifest.instrument_type,
+        "universe_id": template_manifest.universe_id,
+        "direction_mode": template_manifest.direction_mode,
+        "regime_tf": template_manifest.regime_tf,
+        "signal_tf": template_manifest.signal_tf,
+        "trigger_tf": template_manifest.trigger_tf,
+        "execution_tf": template_manifest.execution_tf,
+        "bar_type": template_manifest.bar_type,
+        "closed_bars_only": template_manifest.closed_bars_only,
+        "execution_mode": template_manifest.execution_mode,
+        "required_indicator_columns": list(template_manifest.required_indicator_columns),
+        "search_space_json": (
+            json.dumps(dict(search_space), ensure_ascii=False, sort_keys=True, allow_nan=False)
+            if search_space is not None
+            else None
+        ),
+        "template_manifest_json": identity.canonical_manifest_json,
+        "template_manifest_hash": identity.template_manifest_hash,
+        "author_source": template_manifest.author_source,
+        "source_ref": template_manifest.source_ref,
+        "status": template_manifest.status,
+        "created_at": created_at,
+        "deprecated_at": None,
+    }
+    module_rows = [
+        {
+            "strategy_template_id": identity.strategy_template_id,
+            "family_key": template_manifest.family_key,
+            "template_key": template_manifest.template_key,
+            "template_version": template_manifest.template_version,
+            "module_role": module.role,
+            "module_alias": module.alias,
+            "module_key": module.module_key,
+            "module_version": module.module_version,
+            "timeframe_scope": module.timeframe_scope,
+            "order_index": module.order_index,
+            "enabled": module.enabled,
+            "params_json": canonical_manifest_json(dict(module.params)),
+            "search_space_json": (
+                None
+                if module.search_space is None
+                else canonical_manifest_json(dict(module.search_space))
+            ),
+            "created_at": created_at,
+        }
+        for module in template_manifest.modules
+    ]
+    return {
+        "research_strategy_families": [family_row],
+        "research_strategy_templates": [template_row],
+        "research_strategy_template_modules": module_rows,
+    }
+
+
 def _table_path(*, registry_root: Path, table_name: str) -> Path:
     return registry_root / f"{table_name}.delta"
 
@@ -165,7 +256,9 @@ def _read_rows(path: Path) -> list[dict[str, object]]:
     return read_delta_table_rows(path)
 
 
-def _replace_rows(rows: list[dict[str, object]], *, row: dict[str, object], key_fields: tuple[str, ...]) -> list[dict[str, object]]:
+def _replace_rows(
+    rows: list[dict[str, object]], *, row: dict[str, object], key_fields: tuple[str, ...]
+) -> list[dict[str, object]]:
     def _matches(candidate: dict[str, object]) -> bool:
         return all(candidate.get(field) == row.get(field) for field in key_fields)
 
@@ -181,7 +274,9 @@ def _template_identity_key_from_row(row: dict[str, object]) -> tuple[str, str, s
     )
 
 
-def _template_identity_key_from_manifest(template_manifest: StrategyTemplateManifest) -> tuple[str, str, str]:
+def _template_identity_key_from_manifest(
+    template_manifest: StrategyTemplateManifest,
+) -> tuple[str, str, str]:
     return (
         template_manifest.family_key,
         template_manifest.template_key,
@@ -199,9 +294,7 @@ def _select_canonical_template_row(
         return incoming_row, True
 
     repo_seed_rows = [
-        row
-        for row in existing_identity_rows
-        if str(row.get("author_source", "")) == "repo_seed"
+        row for row in existing_identity_rows if str(row.get("author_source", "")) == "repo_seed"
     ]
     if not repo_seed_rows:
         return incoming_row, True
@@ -229,8 +322,12 @@ def materialize_strategy_template_manifest(
     created_at = created_at or _utc_now_iso()
     contract = phase_stg01_strategy_store_contract()
     family_table = _table_path(registry_root=registry_root, table_name="research_strategy_families")
-    template_table = _table_path(registry_root=registry_root, table_name="research_strategy_templates")
-    template_modules_table = _table_path(registry_root=registry_root, table_name="research_strategy_template_modules")
+    template_table = _table_path(
+        registry_root=registry_root, table_name="research_strategy_templates"
+    )
+    template_modules_table = _table_path(
+        registry_root=registry_root, table_name="research_strategy_template_modules"
+    )
 
     family_id = build_strategy_family_id(
         family_key=family_manifest.family_key,
@@ -376,8 +473,12 @@ def materialize_strategy_instance_manifest(
 ) -> dict[str, object]:
     created_at = created_at or _utc_now_iso()
     contract = phase_stg01_strategy_store_contract()
-    instance_table = _table_path(registry_root=registry_root, table_name="research_strategy_instances")
-    instance_modules_table = _table_path(registry_root=registry_root, table_name="research_strategy_instance_modules")
+    instance_table = _table_path(
+        registry_root=registry_root, table_name="research_strategy_instances"
+    )
+    instance_modules_table = _table_path(
+        registry_root=registry_root, table_name="research_strategy_instance_modules"
+    )
 
     identity = build_strategy_instance_identity(instance_manifest)
     existing_instance_rows = _read_rows(instance_table)
@@ -394,7 +495,7 @@ def materialize_strategy_instance_manifest(
         if matched_instance is not None
         else identity.strategy_instance_id
     )
-    instance_payload = instance_manifest.to_manifest_dict()
+    instance_manifest.to_manifest_dict()
     instance_row = {
         "strategy_instance_id": strategy_instance_id,
         "strategy_template_id": instance_manifest.strategy_template_id,
@@ -414,8 +515,12 @@ def materialize_strategy_instance_manifest(
         "bar_type": instance_manifest.bar_type,
         "closed_bars_only": instance_manifest.closed_bars_only,
         "execution_mode": instance_manifest.execution_mode,
-        "parameter_values_json": json.loads(canonical_manifest_json(dict(instance_manifest.parameter_values))),
-        "risk_policy_json": json.loads(canonical_manifest_json(dict(instance_manifest.risk_policy))),
+        "parameter_values_json": json.loads(
+            canonical_manifest_json(dict(instance_manifest.parameter_values))
+        ),
+        "risk_policy_json": json.loads(
+            canonical_manifest_json(dict(instance_manifest.risk_policy))
+        ),
         "required_indicator_columns": list(instance_manifest.required_indicator_columns),
         "instance_manifest_json": identity.canonical_manifest_json,
         "manifest_hash": identity.manifest_hash,
@@ -445,7 +550,9 @@ def materialize_strategy_instance_manifest(
             "module_key": module.module_key,
             "module_version": module.module_version,
             "timeframe_scope": module.timeframe_scope,
-            "resolved_params_json": json.loads(canonical_manifest_json(dict(module.resolved_params))),
+            "resolved_params_json": json.loads(
+                canonical_manifest_json(dict(module.resolved_params))
+            ),
             "derived_indicator_refs": list(module.derived_indicator_refs),
             "created_at": created_at,
         }
@@ -473,9 +580,15 @@ def materialize_strategy_instance_manifest(
     }
 
 
-def load_strategy_instance_graph(*, registry_root: Path, strategy_instance_id: str) -> dict[str, object]:
-    instance_table = _table_path(registry_root=registry_root, table_name="research_strategy_instances")
-    modules_table = _table_path(registry_root=registry_root, table_name="research_strategy_instance_modules")
+def load_strategy_instance_graph(
+    *, registry_root: Path, strategy_instance_id: str
+) -> dict[str, object]:
+    instance_table = _table_path(
+        registry_root=registry_root, table_name="research_strategy_instances"
+    )
+    modules_table = _table_path(
+        registry_root=registry_root, table_name="research_strategy_instance_modules"
+    )
     instance_rows = _read_rows(instance_table)
     matching_rows = [
         row

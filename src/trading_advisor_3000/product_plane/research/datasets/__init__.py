@@ -1,14 +1,9 @@
 from __future__ import annotations
 
+from typing import Any
+
 from .continuous import CALENDAR_EXPIRY_CONTINUOUS_FRONT_POLICY, ContinuousFrontPolicy
 from .manifest import ResearchDatasetManifest
-from .materialize import (
-    build_research_dataset_manifest,
-    build_research_instrument_tree,
-    load_materialized_research_dataset,
-    materialize_research_dataset,
-    research_dataset_store_contract,
-)
 from .resample import ResamplePlan
 from .splitters import (
     DatasetWindow,
@@ -19,6 +14,21 @@ from .splitters import (
 )
 from .store import ResearchDatasetPartitionKey
 from .views import ResearchBarView
+
+
+def __getattr__(name: str) -> Any:
+    if name in {
+        "build_research_dataset_manifest",
+        "build_research_instrument_tree",
+        "load_materialized_research_dataset",
+        "materialize_research_dataset",
+        "research_dataset_store_contract",
+    }:
+        from . import materialize
+
+        return getattr(materialize, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ContinuousFrontPolicy",

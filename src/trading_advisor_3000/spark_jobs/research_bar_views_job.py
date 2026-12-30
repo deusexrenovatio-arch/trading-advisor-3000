@@ -30,12 +30,14 @@ from trading_advisor_3000.product_plane.research.datasets import (
     ContinuousFrontPolicy,
     ResearchDatasetManifest,
     materialize_research_dataset,
-    research_dataset_store_contract,
 )
 from trading_advisor_3000.product_plane.research.datasets.bar_usage import (
     BAR_USAGE_POLICY_ID,
     BAR_USAGE_PROFILE_FLAGS,
     SPECIAL_SESSION_CLASSES,
+)
+from trading_advisor_3000.product_plane.research.datasets.materialize import (
+    research_dataset_store_contract,
 )
 from trading_advisor_3000.product_plane.runtime.stage_timings import (
     StageTimings,

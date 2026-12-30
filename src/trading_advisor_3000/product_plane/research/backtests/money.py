@@ -8,13 +8,16 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from itertools import accumulate
 from math import floor, isfinite
-from typing import Mapping, Sequence, TypedDict
+from typing import TYPE_CHECKING, Mapping, Sequence, TypedDict
 
 import pandas as pd
 
 from trading_advisor_3000.product_plane.common.economics_contract import (
     MOEX_CONTRACT_ECONOMICS_MODEL_VERSION,
 )
+
+if TYPE_CHECKING:
+    from ..market import Market
 
 MONEY_MODEL_VERSION = "futures_trade_ledger.v4"
 MONEY_SOURCE = "research_bar_views.execution_economics<-canonical_contract_economics"
@@ -25,6 +28,7 @@ MONEY_DATA_CONNECTORS: dict[str, str] = {
 MONEY_EQUITY_MODE = "trade_exit_and_open_mark"
 SIZING_MODE_RISK_PER_TRADE = "risk_per_trade"
 _HISTORY_PREFIX = "historical-go-v1-"
+_published: ContextVar[Market | None] = ContextVar("published_market", default=None)
 _history: ContextVar[str | None] = ContextVar("historical_margin_dataset", default=None)
 
 
@@ -49,7 +53,8 @@ def is_historical_margin_run() -> bool:
 def require_margin_dataset(dataset_version: str) -> None:
     pinned = _history.get()
     if pinned is not None:
-        if dataset_version != pinned:
+        expected = "daily-oi-msk-bf5bc36a" if _published.get() is not None else pinned
+        if dataset_version != expected:
             raise ValueError("dataset_version differs from historical margin pin")
     elif isinstance(dataset_version, str) and dataset_version.strip().lower().startswith(
         _HISTORY_PREFIX
@@ -628,6 +633,8 @@ def _value_native_leg(
     anchor, total, peak = entry, Decimal(0), initial.initial_margin
     held_peak = peak if margin_start == first else 0.0
     method = "constant_tick"
+    market = _published.get()
+    pin = _history.get()
     native = run_row.get("series_mode") == "contract"
     continuous = run_row.get("series_mode") == "continuous_front"
     # In a fixed contract series the OI front is informational. In a CF
@@ -648,37 +655,39 @@ def _value_native_leg(
                     raise MoneyModelError("MONEY_CROSS_CONTRACT_TRADE", f"missing or changed {key}")
         if bar == first:
             continue
-        current = execution_economics_from_row(
-            row,
-            entry_price=entry,
-            commission_per_contract=fee,
-            slippage_ticks=slip,
-        )
-        peak = max(peak, current.initial_margin)
-        if bar >= margin_start:
-            held_peak = max(held_peak, current.initial_margin)
-        boundary = row["economics_effective_from_ts"]
-        changed = (previous.tick_size, previous.tick_value) != (
-            current.tick_size,
-            current.tick_value,
-        )
-        if changed or boundary != prior["economics_effective_from_ts"]:
-            if boundary != _timestamp(
-                prior.get("economics_effective_to_ts"), "economics_effective_to_ts"
-            ):
-                raise MoneyModelError(
-                    "MONEY_INVALID_INTERVAL", "nonadjacent economics_effective_to_ts"
-                )
-        if changed:
-            # Research marks each period at its own effective rate, not the
-            # eventual clearing W. The next observed settlement partitions the
-            # movement; bar quotes cannot stand in for a missing boundary.
-            settlement = _positive(
-                row.get("execution_last_settle_price"), "execution_last_settle_price"
+        points = market.settlements(prior, row, pin) if market is not None else (row,)
+        for row in points:
+            current = execution_economics_from_row(
+                row,
+                entry_price=entry,
+                commission_per_contract=fee,
+                slippage_ticks=slip,
             )
-            total += _movement(anchor, settlement, previous)
-            anchor, method = settlement, "effective_interval_estimate"
-        prior, previous = row, current
+            peak = max(peak, current.initial_margin)
+            if bar >= margin_start:
+                held_peak = max(held_peak, current.initial_margin)
+            boundary = row["economics_effective_from_ts"]
+            changed = (previous.tick_size, previous.tick_value) != (
+                current.tick_size,
+                current.tick_value,
+            )
+            if changed or boundary != prior["economics_effective_from_ts"]:
+                if boundary != _timestamp(
+                    prior.get("economics_effective_to_ts"), "economics_effective_to_ts"
+                ):
+                    raise MoneyModelError(
+                        "MONEY_INVALID_INTERVAL", "nonadjacent economics_effective_to_ts"
+                    )
+            if changed:
+                # Research marks each period at its own effective rate, not the
+                # eventual clearing W. The next observed settlement partitions the
+                # movement; bar quotes cannot stand in for a missing boundary.
+                settlement = _positive(
+                    row.get("execution_last_settle_price"), "execution_last_settle_price"
+                )
+                total += _movement(anchor, settlement, previous)
+                anchor, method = settlement, "effective_interval_estimate"
+            prior, previous = row, current
     total += _movement(anchor, exit_price, previous)
     return initial, previous, float(total), peak, held_peak, method
 

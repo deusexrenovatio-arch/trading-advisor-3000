@@ -28,7 +28,9 @@ def _payload_aliases(payload: Mapping[str, object], name: str) -> tuple[str, ...
     return tuple()
 
 
-def loader_columns_for_search_specs(search_specs: Iterable[StrategyFamilySearchSpec]) -> BacktestInputColumns:
+def loader_columns_for_search_specs(
+    search_specs: Iterable[StrategyFamilySearchSpec],
+) -> BacktestInputColumns:
     price_columns = ["close"]
     indicator_columns: list[str] = []
     derived_columns: list[str] = []

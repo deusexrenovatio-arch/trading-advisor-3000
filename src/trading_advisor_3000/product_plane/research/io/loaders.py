@@ -2,12 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_frame
 
 from .cache import ResearchCacheKey, ResearchFrameCache
+
+if TYPE_CHECKING:
+    from ..market import Market
 
 KEY_COLUMNS = ("contour_id", "contract_id", "instrument_id", "timeframe", "ts")
 MANIFEST_METADATA_COLUMNS = ("dataset_version", "contour_id", "series_mode")
@@ -100,6 +104,49 @@ class ResearchSeriesFrame:
     series_mode: str = "contract"
     signal_frame: pd.DataFrame | None = None
     execution_frame: pd.DataFrame | None = None
+
+
+def _read_frame(
+    market: Market,
+    table: str,
+    request: ResearchSliceRequest,
+    *,
+    metadata: tuple[str, ...],
+    payload: tuple[str, ...],
+) -> pd.DataFrame:
+    predicates = ["dataset_version = ?", "contour_id = ?"]
+    params: list[object] = [request.dataset_version, request.contour_id]
+    if table == "research_bar_views":
+        if request.analysis_only:
+            predicates.append("slice_role = 'analysis'")
+    else:
+        predicates.append("indicator_set_version = ?")
+        params.append(request.indicator_set_version)
+        if table == "research_derived_indicator_frames":
+            predicates.append("derived_indicator_set_version = ?")
+            params.append(request.derived_indicator_set_version)
+    if request.timeframe:
+        predicates.append("timeframe = ?")
+        params.append(request.timeframe)
+    for column, ids in (
+        ("contract_id", request.contract_ids),
+        ("instrument_id", request.instrument_ids),
+        ("series_id", request.series_ids),
+    ):
+        if ids:
+            predicates.append(f"{column} IN ({', '.join('?' for _ in ids)})")
+            params.extend(ids)
+
+    projection = "*"
+    if payload:
+        # Optional indicator aliases may be computed by the strategy itself.
+        available = set(market.db.table(table).columns)
+        columns = dict.fromkeys((*metadata, *KEY_COLUMNS, *payload))
+        projection = ", ".join(
+            '"' + name.replace('"', '""') + '"' for name in columns if name in available
+        )
+    query = f"SELECT {projection} FROM {table} WHERE {' AND '.join(predicates)}"
+    return market.db.sql(query, params=params).to_arrow_table().to_pandas()
 
 
 def _dedupe(values: tuple[str, ...] | list[str]) -> list[str]:

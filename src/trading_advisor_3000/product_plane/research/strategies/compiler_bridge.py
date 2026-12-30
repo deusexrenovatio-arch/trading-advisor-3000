@@ -4,12 +4,19 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from trading_advisor_3000.product_plane.data_plane.delta_runtime import read_delta_table_rows, write_delta_table_rows
+from trading_advisor_3000.product_plane.data_plane.delta_runtime import (
+    read_delta_table_rows,
+    write_delta_table_rows,
+)
 
 from .adapter_contracts import StrategyFamilyAdapter
 from .families import phase_stg02_family_adapters
 from .manifests import build_strategy_family_id, build_strategy_template_identity
-from .storage import materialize_strategy_template_manifest, phase_stg01_strategy_store_contract
+from .storage import (
+    build_strategy_template_rows,
+    materialize_strategy_template_manifest,
+    phase_stg01_strategy_store_contract,
+)
 
 REQUIRED_STG02_ADAPTER_KEYS = (
     "ma_cross",
@@ -67,8 +74,7 @@ def _required_adapter_inventory(
     unexpected = sorted(key for key in by_key if key not in REQUIRED_STG02_ADAPTER_KEYS)
     if missing or unexpected:
         raise ValueError(
-            "phase STG-02 adapter inventory mismatch: "
-            f"missing={missing}, unexpected={unexpected}"
+            f"phase STG-02 adapter inventory mismatch: missing={missing}, unexpected={unexpected}"
         )
     return tuple(by_key[key] for key in REQUIRED_STG02_ADAPTER_KEYS)
 
@@ -102,6 +108,23 @@ def compile_strategy_template_mappings(
     return tuple(mappings)
 
 
+def build_strategy_tables(
+    *,
+    created_at: str | None = None,
+    adapters: tuple[StrategyFamilyAdapter, ...] | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    tables: dict[str, list[dict[str, object]]] = {}
+    for adapter in _required_adapter_inventory(adapters):
+        rows = build_strategy_template_rows(
+            family_manifest=adapter.family_manifest,
+            template_manifest=adapter.template_manifest,
+            created_at=created_at,
+        )
+        for name, records in rows.items():
+            tables.setdefault(name, []).extend(records)
+    return tables
+
+
 def _find_template_row(
     *,
     template_rows: list[dict[str, object]],
@@ -132,9 +155,7 @@ def _retain_stg02_strategy_rows(
         table_path = registry_root / f"{table_name}.delta"
         rows = read_delta_table_rows(table_path)
         retained_rows = [
-            row
-            for row in rows
-            if str(row.get("family_key", "")).strip() in supported_family_keys
+            row for row in rows if str(row.get("family_key", "")).strip() in supported_family_keys
         ]
         if len(retained_rows) != len(rows):
             write_delta_table_rows(
@@ -177,8 +198,12 @@ def materialize_strategy_template_seed_registry(
             {
                 **mapping.to_dict(),
                 "delta_rows": {
-                    "research_strategy_families": str(result["output_paths"]["research_strategy_families"]),
-                    "research_strategy_templates": str(result["output_paths"]["research_strategy_templates"]),
+                    "research_strategy_families": str(
+                        result["output_paths"]["research_strategy_families"]
+                    ),
+                    "research_strategy_templates": str(
+                        result["output_paths"]["research_strategy_templates"]
+                    ),
                     "research_strategy_template_modules": str(
                         result["output_paths"]["research_strategy_template_modules"]
                     ),
