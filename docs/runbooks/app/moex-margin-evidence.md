@@ -240,24 +240,38 @@ Use the [fixture and refusal tests](../../../tests/product-plane/unit/test_moex_
 There is no scheduled loader, production write or cache invalidation.
 Withholding the report has no effect on existing v8 inputs.
 
-## Historical Research command on a sealed release
+## Run and verify a historical strategy campaign
 
-Historical reconstruction is a separate production consumer. Specify
-one instrument, start and end session dates and a strategy already in
-the registry. The strategy owns the execution clock. The default is
-ma-cross-v1 at 15m, one parameter combination and RUB 100,000. Commission
-per contract per side and slippage in ticks default to zero in the
-engine. Pass explicit values to model costs.
+Run the Dagster job from the checkout with the selected production root,
+the local DuckDB 2.0.0 package directory and a new output directory outside
+production. This example ranks two moving-average parameter combinations
+for Brent at 15 minutes. Costs and sizing come from the campaign file.
 
 ```text
-python -B deployment/duckdb-production/historical_backtest.py --root RELEASE --receipt-sha256 APPROVED_SHA --instrument FUT_BR --start 2026-12-17 --end 2026-12-18 --commission 1 --slippage 1 --output NEW_DIRECTORY
+python -E -P -B deployment/duckdb-production/dagster_backtest.py --production PRODUCTION --duckdb VENDOR --campaign product-plane/campaigns/duckdb_br_15m.backtest.yaml --output NEW_DIRECTORY
+python -E -P -B deployment/duckdb-production/verify_campaign.py NEW_DIRECTORY --production PRODUCTION --duckdb VENDOR
+```
+
+The job reads the published market and matching historical valuation
+without rebuilding either. Check the independent reader's status, publication
+identity, ledger version, trade count and rankings in `research.duckdb`.
+Keep results separate from causal runs and runtime queues. Projection is disabled.
+
+## Verify an archived margin packet
+
+The former direct backtest launcher has been retired. For an independent
+check of an existing packet, use its approved receipt and frozen session range.
+This prints session evidence as JSON and creates no strategy results.
+
+```text
+python -E -P -B deployment/duckdb-production/verify_frozen_margin.py --duckdb VENDOR --root RELEASE --receipt-sha256 APPROVED_SHA --instrument FUT_BR --timeframe 15m --start 2026-12-17 --end 2026-12-18
 ```
 
 RELEASE contains an independent byte copy of the selected market.duckdb
 and pack/receipt.json, pack/economics.csv and supporting provenance.
 Require a stable selected Research and Data parent, source manifest and
 DB hash, with no pending transaction or WAL. Never point at a writable
-production catalog. Use the reviewed receipt SHA in the release launcher.
+production catalog. Use the reviewed receipt SHA in the verifier.
 A receipt pins the database and amounts. The source artifact is prepared
 and independently checked outside the active database. Keep origin
 documents, source dates, row exclusions and checksums beside the packet.
@@ -266,7 +280,7 @@ The release covers fixed dates. A nightly publication cannot silently move
 this horizon. Updating it requires a new reviewed packet, immutable reader
 release and acceptance on matching inputs. No storage switch is required.
 
-The historical consumer uses the native price and existing bar eligibility.
+The verifier uses the native price and frozen bar eligibility.
 It looks up the exact active contract and half-open economic interval at
 the execution close. A Saturday regime may remain valid through Monday.
 A missing or inconsistent row stops the requested slice. The recorded
@@ -277,14 +291,11 @@ continuous series and its decision timestamps remain assumptions.
 Treat all outputs as look-ahead for margin. An ISS observation later in
 the session can determine funds earlier that session. An early curve or
 radius can be reconstructed from the first available observation of the
-same underlying. Inspect sessions.csv for the class and evidence digest.
+same underlying. Inspect the JSON sessions for the class and evidence digest.
 An exchange amount does not receive a second adjustment. Reconstructed
 amounts are estimates. No future quote, delayed calibration multiplier or
 backward interpolation of returns is used to fill a missing risk field.
 
-The command writes a new results directory with a JSON report, session
-evidence and isolated Delta ledger, stats and rankings. It uses no shared
-input cache. Keep outputs separate from causal runs and runtime queues.
-A report requires its scoped historical ledger ID. Projection is disabled.
-Rollback consists of withdrawing this launcher. Leave the prior reader,
-its immutable historical outputs, the scheduler and market selection intact.
+Preserve earlier reports, `sessions.csv`, isolated ledgers, statistics and
+rankings together with their original scoped historical ledger IDs. The
+archive verifier leaves these files, the scheduler and market selection intact.

@@ -450,6 +450,39 @@ This page is the stable map of the current research platform.
 It replaces the old mental model where research was mostly a snapshot-centric path with a candidate table at the end.
 The primary route is now a materialized, versioned pipeline with explicit data-prep, strategy-registry, backtest, ranking, and projection stages.
 
+## Historical strategy campaigns on DuckDB
+
+This decision governs the historical Strategy Factory and supersedes the older
+storage, backtest and Delta input descriptions below for that route. The separate
+data-preparation jobs keep their own contracts. The selected market binding,
+research parent, accepted manifests and historical valuation receipt must agree.
+Open market and valuation catalogs read-only. Check the selection again before
+publishing. No resampling, refresh, revaluation, fallback or runtime patching.
+
+Dagster owns the six stages of `research_backtest_job`. Validate and lock the
+campaign, build the registry, simulate, rank, check evaluations and publish.
+Each instrument keeps its execution clock. Stability, ranks, search IDs and
+ranking IDs distinguish the underlying instrument. Vectorbt and the futures
+ledger keep their existing responsibilities. Historical margin never authorizes
+projection. The strategy package requires no Spark or Delta installation.
+
+One writer creates a new `research.duckdb` per campaign run. Write typed results,
+strategy inventory, statistics, ranking indices and the success record in one
+transaction. A failure rolls back the transaction. JSON receipts identify a run
+and its database but cannot establish publication on their own. An independent
+read-only connection reconciles the stored tables and the Dagster receipt.
+The result root must be new and outside production. Keep old outputs immutable.
+Rollback selects the previous code and its own outputs. Never change the market
+selection or reinterpret old results as a new campaign.
+
+Accepted for the single-process Dagster route in the
+[Research operations guide](docs/runbooks/app/research-plane-operations.md).
+The prior release at `c85ad5a7` patched a copy of the valuation application
+and depended on a second storage engine. Dual writing would introduce two
+independent commit points. Implementation, isolated validation and service
+deployment require separate evidence. Revisit this decision before enabling
+remote workers, concurrent writers or live projection.
+
 ## Primary Path
 
 ```text
@@ -477,24 +510,24 @@ What this means in practice:
 - expensive indicator and derived-indicator work is moved out of the hot backtest loop;
 - `research_data_prep_job` is the product data-prep contour and is triggered after the canonical MOEX baseline update succeeds;
 - strategy registry refresh is intentionally separate from data prep, so strategy inventory changes do not masquerade as canonical data freshness work;
-- strategy templates live in Delta registry tables; concrete `StrategyInstance` rows are created only after promotion from parametric results;
-- backtest inputs are read from Delta through native Delta/Arrow predicates and strategy-column projection before Python/vectorbt sees them;
+- historical strategy templates live in the campaign database; concrete `StrategyInstance` rows are created only after promotion from parametric results;
+- backtest inputs are read from DuckDB through SQL predicates and strategy-column projection before Python/vectorbt sees them;
 - reused backtest runs enter through `research_backtest_job` and validate the existing gold layer through `research_campaign_context` and `research_backtest_batches` run config instead of rematerializing data-prep assets;
 - vectorbt receives family-level MTF-resolved matrix inputs, generates entry/exit indices through `SignalFactory.from_choice_func`, and executes through `Portfolio.from_signals`;
 - futures contract sizing and monetary aggregates follow the [futures backtest money authority](docs/architecture/product-plane/futures-backtest-money-authority.md): the ledger interprets vectorbt trade events using execution economics, while Sharpe/Sortino/Calmar remain vectorbt metrics;
 - primary result identity is `param_hash`, while compatibility tables may still expose downstream run/stat/trade rows for ranking and projection consumers;
-- adaptive optimizer state is Delta-first run provenance; Optuna proposes trial parameters, while `research_optimizer_studies`, `research_optimizer_trials`, and `research_optimizer_selections` explain selected `param_hash` rows. Persisted backtest results retain the distinct event-simulation and monetary-metric authorities above;
+- adaptive optimizer state belongs to the campaign database; Optuna proposes trial parameters, while `research_optimizer_studies`, `research_optimizer_trials`, and `research_optimizer_selections` explain selected `param_hash` rows. Persisted backtest results retain the distinct event-simulation and monetary-metric authorities above;
 - `nested_walk_forward_v1` separates optimizer-visible validation folds from blind confirmation folds; confirmation runs use the frozen selected `param_hash` and can only pass or fail the strategy evaluation verdict;
 - `policy_pass` is only research ranking success; `research_strategy_evaluation_profiles` records paper-signal, paper-trade, and live-candidate readiness with blocker reasons in the same post-backtest evaluation output;
-- Dagster handoff between research assets passes Delta manifests, paths, row counts, and run metadata; large row sets such as trades, stats, and ranking inputs are read from Delta inside the owning step instead of being pickled through the orchestrator;
+- The Dagster session passes the computed batch to ranking by reference. DuckDB checks the resulting rankings and ledger within the same transaction before publication.
 - repeated research runs reuse the materialized layer and in-process cache;
 - [semantic compute contracts](docs/architecture/product-plane/semantic-compute-contract.md) distinguish numerical compatibility from operational source releases, QC/proof changes and physical schema; raw operation/resume/publication provenance remains exact;
-- successful campaign runs publish global run-stat/ranking indices and strategy notes from the research registry root;
+- successful historical runs publish statistics and ranking indices in the same database.
 - runtime consumes projected candidates instead of knowing research internals.
 
 ## Strategy Registry Layer
 
-The research strategy registry layer in Delta includes:
+The campaign database includes these registry tables.
 - `research_strategy_families`
 - `research_strategy_templates`
 - `research_strategy_template_modules`
@@ -502,7 +535,8 @@ The research strategy registry layer in Delta includes:
 - `research_campaign_runs`
 - `research_run_stats_index`
 - `research_rankings_index`
-- `research_strategy_notes`
+
+Campaign findings are stored in `research_run_findings`. Only the separate preparation registry owns `research_strategy_notes`.
 
 Current adapter inventory for parametric family search:
 1. `ma_cross` -> `python_adapter:trading_advisor_3000.product_plane.research.strategies.families.ma_cross.ma_cross_family_adapter`

@@ -1,14 +1,19 @@
-"""An older published DuckDB remains read-only in historical simulations."""
+"""Frozen evidence stays independently verifiable after retiring the old strategy runner."""
 
 import hashlib
 import json
 import runpy
+import subprocess
+import sys
+from datetime import date
 from pathlib import Path
 
 import pytest
 
 duckdb = pytest.importorskip("duckdb")
-MODULE = Path(__file__).resolve().parents[3] / "deployment/duckdb-production/historical_backtest.py"
+MODULE = (
+    Path(__file__).resolve().parents[3] / "deployment/duckdb-production/verify_frozen_margin.py"
+)
 app = runpy.run_path(str(MODULE))
 
 
@@ -84,10 +89,9 @@ def test_daily_binding_rejects_late_prices_mixed_units_and_missing_risk():
             validate(db, 2)
 
 
-def test_weekend_interval_roll_and_liquidity():
-    from datetime import date
-
-    with duckdb.connect() as db:
+def test_weekend_interval_roll_and_liquidity(tmp_path):
+    database = tmp_path / "market.duckdb"
+    with duckdb.connect(str(database)) as db:
         db.execute("""
         CREATE TABLE research_bar_views AS SELECT
             'source' dataset_version,'pit_active_front' contour_id,'FUT_MXI' instrument_id,
@@ -125,13 +129,12 @@ def test_weekend_interval_roll_and_liquidity():
         """)
 
         def select():
-            return app["select_bars"](
-                db, "FUT_MXI", "15m", date(2026, 3, 16), date(2026, 3, 17), "hist"
-            )
+            return app["select_bars"](db, "FUT_MXI", "15m", date(2026, 3, 16), date(2026, 3, 17))
 
-        assert app["select_bars"](
-            db, "FUT_MXI", "15m", date(2026, 3, 16), date(2026, 3, 16), "hist"
-        ) == ("source", 1)
+        assert app["select_bars"](db, "FUT_MXI", "15m", date(2026, 3, 16), date(2026, 3, 16)) == (
+            "source",
+            1,
+        )
         assert select() == ("source", 2)
         assert db.sql("""SELECT execution_roll_exit, execution_step_price_rub,
              execution_margin_required_estimate FROM history ORDER BY ts""").fetchall() == [
@@ -151,3 +154,52 @@ def test_weekend_interval_roll_and_liquidity():
             with pytest.raises(ValueError, match="unverified slice"):
                 select()
             db.execute("ROLLBACK")
+
+        packet = tmp_path / "pack"
+        packet.mkdir()
+        amounts = packet / "economics.csv"
+        db.execute("COPY money TO ? (FORMAT CSV, HEADER)", [str(amounts)])
+        db.execute("DROP TABLE money")
+
+    receipt = packet / "receipt.json"
+    receipt.write_text(
+        json.dumps(
+            {
+                "mode": "historical_reconstruction",
+                "price_lookahead": False,
+                "strict_admissible": False,
+                "generation": "a" * 64,
+                "output_rows": 2,
+                "outputs": {"economics.csv": {"sha256": digest(amounts)}},
+                "extraction_sha256": digest(database),
+            }
+        )
+    )
+    before = {p: digest(p) for p in tmp_path.rglob("*") if p.is_file()}
+    command = [
+        sys.executable,
+        "-E",
+        "-P",
+        "-B",
+        str(MODULE),
+        "--duckdb",
+        str(Path(duckdb.__file__).resolve().parents[1]),
+        "--root",
+        str(tmp_path),
+        "--receipt-sha256",
+        digest(receipt),
+        "--instrument",
+        "FUT_MXI",
+        "--timeframe",
+        "15m",
+        "--start",
+        "2026-03-16",
+        "--end",
+        "2026-03-17",
+    ]
+    result = json.loads(subprocess.check_output(command))
+    assert result["bars"] == 2 and result["projection_allowed"] is False
+    assert result["sessions"][0]["roll_exits"] == 1
+    assert result["sessions"][1]["margin_rub"] == 2000
+    assert result["receipt_sha256"] == digest(receipt)
+    assert {p: digest(p) for p in tmp_path.rglob("*") if p.is_file()} == before
